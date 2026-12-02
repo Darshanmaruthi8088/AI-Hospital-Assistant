@@ -1,19 +1,24 @@
 from datetime import date, datetime, time
 from urllib.error import URLError
 from typing import Literal
+import re
 
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
 import patient_store
 import staff_store
 import appointment_store
+import lab_store
 from rag_engine import answer_patient_question, answer_question
 
 app = FastAPI(
     title="AI Hospital Information Assistant",
-    description="RAG-based hospital information assistant API",
+    description=(
+        "Hospital information API with Excel-backed patient, staff, appointment and laboratory workflows. "
+        "Laboratory role checks are demonstration workflow validation, not authentication or security enforcement."
+    ),
     version="1.0.0",
 )
 app.add_middleware(
@@ -165,9 +170,112 @@ class AppointmentStatusRequest(APIRequestModel):
     Updated_By: str = Field(..., min_length=1, max_length=200)
 
 
+class LabParameterRequest(APIRequestModel):
+    Parameter_ID: str | None = Field(default=None, max_length=100)
+    Parameter_Name: str = Field(..., min_length=1, max_length=200)
+    Data_Type: Literal["Numeric", "Qualitative"] = "Numeric"
+    Unit: str | None = Field(default=None, max_length=100)
+    Reference_Low: float | None = None
+    Reference_High: float | None = None
+    Qualitative_Reference: str | None = Field(default=None, max_length=500)
+    Demo_Data: bool = False
+
+
+class LabParameterUpdateRequest(APIRequestModel):
+    Parameter_Name: str | None = Field(default=None, min_length=1, max_length=200)
+    Data_Type: Literal["Numeric", "Qualitative"] | None = None
+    Unit: str | None = Field(default=None, max_length=100)
+    Reference_Low: float | None = None
+    Reference_High: float | None = None
+    Qualitative_Reference: str | None = Field(default=None, max_length=500)
+    Demo_Data: bool | None = None
+
+
+class LabCatalogueCreateRequest(APIRequestModel):
+    Test_ID: str | None = Field(default=None, max_length=60)
+    Test_Name: str = Field(..., min_length=1, max_length=200)
+    Category: str = Field(..., min_length=1, max_length=100)
+    Sample_Type: str = Field(..., min_length=1, max_length=120)
+    Price_INR: float = Field(..., ge=0)
+    Preparation_Instructions: str = Field(default="", max_length=2000)
+    Processing_Time_Hours: float = Field(..., gt=0)
+    Active: bool = True
+    Demo_Data: bool = False
+    Parameters: list[LabParameterRequest] = Field(..., min_length=1)
+
+
+class LabCatalogueUpdateRequest(APIRequestModel):
+    Test_Name: str | None = Field(default=None, min_length=1, max_length=200)
+    Category: str | None = Field(default=None, min_length=1, max_length=100)
+    Sample_Type: str | None = Field(default=None, min_length=1, max_length=120)
+    Price_INR: float | None = Field(default=None, ge=0)
+    Preparation_Instructions: str | None = Field(default=None, max_length=2000)
+    Processing_Time_Hours: float | None = Field(default=None, gt=0)
+    Active: bool | None = None
+
+
+class LabRequestCreateRequest(APIRequestModel):
+    Patient_ID: str = Field(..., min_length=1, max_length=100)
+    Referring_Doctor_ID: str = Field(..., min_length=1, max_length=100)
+    Test_IDs: list[str] = Field(..., min_length=1)
+    Priority: Literal["Routine", "Urgent", "STAT"] = "Routine"
+    Appointment_ID: str | None = Field(default=None, max_length=100)
+    Requested_By: str = Field(default="Front Desk", min_length=1, max_length=200)
+
+
+class LabSampleCollectionRequest(APIRequestModel):
+    Collected_By: str = Field(..., min_length=1, max_length=100)
+    Assigned_Technician_ID: str = Field(..., min_length=1, max_length=100)
+    Test_IDs: list[str] | None = None
+    Collection_Time: datetime | None = None
+
+
+class LabProcessingRequest(APIRequestModel):
+    Technician_ID: str = Field(..., min_length=1, max_length=100)
+
+
+class LabResultEntry(APIRequestModel):
+    Test_ID: str = Field(..., min_length=1, max_length=100)
+    Parameter_ID: str = Field(..., min_length=1, max_length=100)
+    Result_Value: str = Field(..., min_length=1, max_length=500)
+    Observation: str | None = Field(default=None, max_length=2000)
+
+
+class LabResultsEntryRequest(APIRequestModel):
+    Entered_By: str = Field(..., min_length=1, max_length=100)
+    Results: list[LabResultEntry] = Field(..., min_length=1)
+
+
+class LabResultCorrectionRequest(APIRequestModel):
+    Corrected_By: str = Field(..., min_length=1, max_length=100)
+    Result_Value: str = Field(..., min_length=1, max_length=500)
+    Observation: str | None = Field(default=None, max_length=2000)
+    Correction_Reason: str = Field(..., min_length=1, max_length=2000)
+
+
+class LabVerificationRequest(APIRequestModel):
+    Verified_By: str = Field(..., min_length=1, max_length=100)
+    Verification_Note: str = Field(default="", max_length=2000)
+
+
+class LabReportReleaseRequest(APIRequestModel):
+    Released_By: str = Field(..., min_length=1, max_length=100)
+
+
+class LabSampleRejectRequest(APIRequestModel):
+    Rejected_By: str = Field(..., min_length=1, max_length=100)
+    Reason: str = Field(..., min_length=1, max_length=2000)
+
+
+class LabRequestCancelRequest(APIRequestModel):
+    Cancelled_By: str = Field(..., min_length=1, max_length=100)
+    Reason: str = Field(..., min_length=1, max_length=2000)
+
+
 @app.on_event("startup")
 def initialize_appointment_records():
     appointment_store.initialize_store()
+    lab_store.initialize_store()
 
 
 @app.get("/")
@@ -294,6 +402,16 @@ def get_patient(patient_id: str):
     if patient is None:
         raise HTTPException(status_code=404, detail="Patient not found.")
     return patient
+
+
+@app.get("/patients/{patient_id}/laboratory-history")
+def get_patient_laboratory_history(patient_id: str):
+    try:
+        return lab_store.get_patient_history(patient_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory or patient storage is unavailable.") from error
 
 
 @app.get("/staff")
@@ -730,6 +848,274 @@ def update_appointment_record_status(
         raise HTTPException(status_code=503, detail="Appointment storage is unavailable.") from error
 
 
+@app.get("/laboratory/summary")
+def get_laboratory_summary():
+    try:
+        return lab_store.get_summary()
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="Laboratory or patient/staff storage is unavailable.") from error
+
+
+@app.get("/laboratory/catalogue")
+def get_laboratory_catalogue(active_only: bool = False):
+    try:
+        return lab_store.list_catalogue(active_only=active_only)
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="Laboratory catalogue storage is unavailable or invalid.") from error
+
+
+@app.post("/laboratory/catalogue", status_code=201)
+def create_laboratory_catalogue_test(request: LabCatalogueCreateRequest):
+    try:
+        payload = request.model_dump()
+        payload["Parameters"] = [item.model_dump() for item in request.Parameters]
+        return lab_store.create_catalogue_test(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory catalogue storage is unavailable.") from error
+
+
+@app.put("/laboratory/catalogue/{test_id}")
+def update_laboratory_catalogue_test(test_id: str, request: LabCatalogueUpdateRequest):
+    try:
+        result = lab_store.update_catalogue_test(test_id, request.model_dump(exclude_unset=True, exclude_none=True))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory catalogue storage is unavailable.") from error
+    if result is None:
+        raise HTTPException(status_code=404, detail="Laboratory test was not found.")
+    return result
+
+
+@app.post("/laboratory/catalogue/{test_id}/parameters", status_code=201)
+def add_laboratory_test_parameter(test_id: str, request: LabParameterRequest):
+    try:
+        result = lab_store.add_catalogue_parameter(test_id, request.model_dump(exclude_none=True))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory catalogue storage is unavailable.") from error
+    if result is None:
+        raise HTTPException(status_code=404, detail="Laboratory test was not found.")
+    return result
+
+
+@app.put("/laboratory/catalogue/{test_id}/parameters/{parameter_id}")
+def update_laboratory_test_parameter(test_id: str, parameter_id: str, request: LabParameterUpdateRequest):
+    try:
+        result = lab_store.update_catalogue_parameter(
+            test_id, parameter_id,
+            request.model_dump(exclude_unset=True, exclude_none=True),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory catalogue storage is unavailable.") from error
+    if result is None:
+        raise HTTPException(status_code=404, detail="Laboratory test or parameter was not found.")
+    return result
+
+
+@app.get("/laboratory/technicians/availability")
+def get_laboratory_technician_availability(on_date: date | None = None, at_time: time | None = None):
+    try:
+        return lab_store.list_technician_availability(on_date, at_time)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Staff duty roster is unavailable.") from error
+
+
+@app.get("/laboratory/requests")
+def list_laboratory_requests(
+    patient_id: str | None = None,
+    doctor_id: str | None = None,
+    technician_id: str | None = None,
+    test_id: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    priority: Literal["Routine", "Urgent", "STAT"] | None = None,
+    status: Literal[
+        "Requested", "Sample Collected", "In Progress", "Results Entered", "Verified",
+        "Report Released", "Cancelled", "Sample Rejected", "Recollection Required",
+    ] | None = None,
+    q: str | None = None,
+):
+    try:
+        return lab_store.list_requests(
+            patient_id=patient_id, doctor_id=doctor_id, technician_id=technician_id,
+            test_id=test_id, date_from=date_from, date_to=date_to, priority=priority,
+            status=status, query=q,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory, patient, or staff storage is unavailable.") from error
+
+
+@app.post("/laboratory/requests", status_code=201)
+def create_laboratory_request(request: LabRequestCreateRequest):
+    try:
+        return lab_store.create_request(request.model_dump())
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory, patient, staff, or appointment storage is unavailable.") from error
+
+
+@app.get("/laboratory/requests/{request_id}")
+def get_laboratory_request(request_id: str):
+    try:
+        record = lab_store.get_request(request_id)
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="Laboratory, patient, or staff storage is unavailable or invalid.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Laboratory request was not found.")
+    return record
+
+
+@app.post("/laboratory/requests/{request_id}/collect")
+def collect_laboratory_samples(request_id: str, request: LabSampleCollectionRequest):
+    try:
+        record = lab_store.collect_samples(
+            request_id, collected_by=request.Collected_By,
+            assigned_technician_id=request.Assigned_Technician_ID,
+            test_ids=request.Test_IDs, collection_time=request.Collection_Time,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory or staff duty storage is unavailable.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Laboratory request was not found.")
+    return record
+
+
+@app.post("/laboratory/requests/{request_id}/start")
+def start_laboratory_processing(request_id: str, request: LabProcessingRequest):
+    try:
+        record = lab_store.start_processing(request_id, technician_id=request.Technician_ID)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory or staff duty storage is unavailable.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Laboratory request was not found.")
+    return record
+
+
+@app.post("/laboratory/requests/{request_id}/results")
+def enter_laboratory_results(request_id: str, request: LabResultsEntryRequest):
+    try:
+        record = lab_store.enter_results(
+            request_id, entered_by=request.Entered_By,
+            results=[item.model_dump() for item in request.Results],
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory or staff duty storage is unavailable.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Laboratory request was not found.")
+    return record
+
+
+@app.put("/laboratory/results/{result_id}")
+def correct_laboratory_result(result_id: str, request: LabResultCorrectionRequest):
+    try:
+        record = lab_store.correct_result(
+            result_id, corrected_by=request.Corrected_By,
+            result_value=request.Result_Value, observation=request.Observation,
+            correction_reason=request.Correction_Reason,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory or staff storage is unavailable.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Laboratory result was not found.")
+    return record
+
+
+@app.post("/laboratory/requests/{request_id}/verify")
+def verify_laboratory_results(request_id: str, request: LabVerificationRequest):
+    try:
+        record = lab_store.verify_results(
+            request_id, verified_by=request.Verified_By,
+            verification_note=request.Verification_Note,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory or staff storage is unavailable.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Laboratory request was not found.")
+    return record
+
+
+@app.post("/laboratory/requests/{request_id}/release")
+def release_laboratory_report(request_id: str, request: LabReportReleaseRequest):
+    try:
+        record = lab_store.release_report(request_id, released_by=request.Released_By)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory or staff storage is unavailable.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Laboratory request was not found.")
+    return record
+
+
+@app.post("/laboratory/requests/{request_id}/cancel")
+def cancel_laboratory_request(request_id: str, request: LabRequestCancelRequest):
+    try:
+        record = lab_store.cancel_request(
+            request_id, cancelled_by=request.Cancelled_By, reason=request.Reason,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory or staff storage is unavailable.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Laboratory request was not found.")
+    return record
+
+
+@app.post("/laboratory/samples/{sample_id}/reject")
+def reject_laboratory_sample(sample_id: str, request: LabSampleRejectRequest):
+    try:
+        record = lab_store.reject_sample(
+            sample_id, rejected_by=request.Rejected_By, reason=request.Reason,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Laboratory or staff storage is unavailable.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Laboratory sample was not found.")
+    return record
+
+
+@app.get("/laboratory/requests/{request_id}/report.pdf")
+def download_laboratory_report(request_id: str):
+    try:
+        content = lab_store.get_report_pdf(request_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except (OSError, KeyError) as error:
+        raise HTTPException(status_code=503, detail="Laboratory, patient, or staff storage is unavailable.") from error
+    if content is None:
+        raise HTTPException(status_code=404, detail="Laboratory request was not found.")
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", request_id)
+    return Response(
+        content=content,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_id}-lab-report.pdf"'},
+    )
+
+
 @app.post("/ask")
 def ask(request: QuestionRequest):
     question = request.question.strip()
@@ -751,6 +1137,16 @@ def ask(request: QuestionRequest):
         if patient is None:
             raise HTTPException(status_code=404, detail="Patient not found.")
 
+    lab_result = None
+    if not appointment_store.is_appointment_question(question) and not lab_store.is_laboratory_knowledge_question(question):
+        try:
+            lab_result = lab_store.answer_structured_question(question, patient_id=patient_id)
+        except (OSError, ValueError) as error:
+            raise HTTPException(
+                status_code=503,
+                detail="Laboratory, patient, staff, or duty roster records could not be read.",
+            ) from error
+
     if appointment_store.is_appointment_question(question):
         try:
             result = appointment_store.answer_appointment_question(
@@ -762,6 +1158,15 @@ def ask(request: QuestionRequest):
                 status_code=503,
                 detail="Appointment, patient, staff, or roster data could not be read.",
             ) from error
+    elif lab_result is not None:
+        result = lab_result
+    elif lab_store.is_laboratory_knowledge_question(question):
+        try:
+            result = answer_question(question)
+        except URLError as error:
+            raise HTTPException(status_code=503, detail="Could not connect to the local Ollama service.") from error
+        except Exception as error:
+            raise HTTPException(status_code=500, detail="The hospital knowledge assistant could not process the question.") from error
     elif patient_id is not None:
         try:
             result = answer_patient_question(question, patient)

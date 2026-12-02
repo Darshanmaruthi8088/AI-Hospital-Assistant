@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import "./App.css";
 import Appointments from "./Appointments.jsx";
+import Laboratory, { PatientLaboratoryHistory } from "./Laboratory.jsx";
 
 const localDateValue = (value) => {
   const date = value instanceof Date ? value : new Date(value);
@@ -1421,7 +1422,10 @@ function App() {
             <span className="sidebar-icon">▣</span> Appointments
           </button>
 
-          <button className="sidebar-link" disabled>
+          <button
+            className={`sidebar-link ${activePage === "laboratory" ? "active" : ""}`}
+            onClick={() => setActivePage("laboratory")}
+          >
             <span className="sidebar-icon">⚕</span> Laboratory
           </button>
 
@@ -1472,6 +1476,8 @@ function App() {
                     ? "Attendance Management"
                   : activePage === "appointments"
                     ? "Appointment Management"
+                  : activePage === "laboratory"
+                    ? "Laboratory Management"
                   : "Chat Assistant"}
           </h1>
           <p>
@@ -1489,6 +1495,8 @@ function App() {
                     ? "Record and correct attendance linked to duty assignments"
                   : activePage === "appointments"
                     ? "Book and manage visits using live doctor duty availability"
+                  : activePage === "laboratory"
+                    ? "Manage test requests, samples, results and released reports"
                   : "Ask questions about hospital information"}
           </p>
         </div>
@@ -1872,6 +1880,7 @@ function App() {
                   ))}
                 </div>
               )}
+              <PatientLaboratoryHistory key={selectedPatient.Patient_ID} patientId={selectedPatient.Patient_ID} />
             </div>
           )}
 
@@ -3525,6 +3534,8 @@ function App() {
         </section>
       ) : activePage === "appointments" ? (
         <Appointments />
+      ) : activePage === "laboratory" ? (
+        <Laboratory />
       ) : (
         <>
       <main className="chat-container">
