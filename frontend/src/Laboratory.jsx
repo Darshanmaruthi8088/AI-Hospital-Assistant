@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import "./Laboratory.css";
+import { formatConfiguredDate } from "./preferences.js";
 
 const API = "http://127.0.0.1:8000";
 const todayValue = () => {
@@ -39,9 +40,7 @@ const jsonOptions = (method, body) => ({
 });
 
 const statusClass = (value) => String(value || "unknown").toLowerCase().replaceAll(" ", "-");
-const formatDate = (value) => value
-  ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(`${String(value).slice(0, 10)}T12:00:00`))
-  : "—";
+const formatDate = (value) => formatConfiguredDate(value);
 const formatMoney = (value) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(Number(value || 0));
 
 function Modal({ title, subtitle, onClose, children, wide = false }) {

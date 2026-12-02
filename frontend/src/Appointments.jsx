@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import "./Appointments.css";
+import { formatConfiguredDate, formatConfiguredTime } from "./preferences.js";
 
 const API_BASE = "http://127.0.0.1:8000";
 const TODAY = localDateValue(new Date());
@@ -29,15 +30,11 @@ function getDateRange(anchor, mode) {
 
 function formatDate(value, options = { dateStyle: "medium" }) {
   if (!value) return "—";
-  return new Intl.DateTimeFormat(undefined, options).format(parseLocalDate(value));
+  return formatConfiguredDate(value, options);
 }
 
 function formatTime(value) {
-  if (!value) return "—";
-  const [hour = "0", minute = "0"] = String(value).split(":");
-  const date = new Date();
-  date.setHours(Number(hour), Number(minute), 0, 0);
-  return new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(date);
+  return formatConfiguredTime(value);
 }
 
 function responseError(payload, fallback) {
@@ -166,7 +163,7 @@ function AppointmentForm({
             </label>
 
             <label>
-              Available 30-minute time slot *
+              Available time slot *
               <select
                 required
                 value={values.Appointment_Time}

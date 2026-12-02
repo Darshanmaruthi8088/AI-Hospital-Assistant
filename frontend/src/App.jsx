@@ -2,6 +2,8 @@ import { useState, useEffect, useRef } from "react";
 import "./App.css";
 import Appointments from "./Appointments.jsx";
 import Laboratory, { PatientLaboratoryHistory } from "./Laboratory.jsx";
+import Settings, { NotificationBell } from "./Settings.jsx";
+import { formatConfiguredDate, formatConfiguredDateTime, setDisplayPreferences } from "./preferences.js";
 
 const localDateValue = (value) => {
   const date = value instanceof Date ? value : new Date(value);
@@ -14,9 +16,7 @@ const localDateValue = (value) => {
 const parseLocalDate = (value) => new Date(`${value}T12:00:00`);
 
 const formatRosterDate = (value, options = { dateStyle: "medium" }) =>
-  value
-    ? new Intl.DateTimeFormat(undefined, options).format(parseLocalDate(value))
-    : "—";
+  value ? formatConfiguredDate(value, options) : "—";
 
 const getRosterRange = (dateValue, mode) => {
   const anchor = parseLocalDate(dateValue);
@@ -47,12 +47,10 @@ const responseErrorMessage = (payload, fallback) => {
 
 const formatAttendanceDateTime = (value) => {
   if (!value) return "—";
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return value;
-  return new Intl.DateTimeFormat(undefined, {
+  return formatConfiguredDateTime(value, {
     dateStyle: "medium",
     timeStyle: "short",
-  }).format(parsed);
+  });
 };
 
 const formatDateTimeInput = (value) =>
@@ -67,6 +65,8 @@ function App() {
   const attendanceCorrectionLock = useRef(false);
   const [question, setQuestion] = useState("");
   const [activePage, setActivePage] = useState("dashboard");
+  const [applicationSettings, setApplicationSettings] = useState(null);
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia?.("(prefers-color-scheme: dark)").matches || false);
   const [patients, setPatients] = useState([]);
   const [patientsLoading, setPatientsLoading] = useState(false);
   const [patientError, setPatientError] = useState("");
@@ -148,6 +148,36 @@ function App() {
   const [attendanceCorrectionMessage, setAttendanceCorrectionMessage] = useState("");
   const [attendanceFeedback, setAttendanceFeedback] = useState("");
   const [attendanceFeedbackType, setAttendanceFeedbackType] = useState("success");
+
+  useEffect(() => {
+    let active = true;
+    fetch("http://127.0.0.1:8000/settings")
+      .then((response) => response.ok ? response.json() : null)
+      .then((payload) => { if (active && payload?.settings) { setApplicationSettings(payload.settings); setDisplayPreferences(payload.settings.general); } })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const query = window.matchMedia?.("(prefers-color-scheme: dark)");
+    if (!query) return undefined;
+    const updateTheme = (event) => setSystemDark(event.matches);
+    query.addEventListener?.("change", updateTheme);
+    return () => query.removeEventListener?.("change", updateTheme);
+  }, []);
+
+  const hospitalName = applicationSettings?.general?.hospitalName || "MediCare";
+  const logoDataUrl = applicationSettings?.general?.logoDataUrl || "";
+  const appearance = applicationSettings?.appearance || {};
+  const effectiveTheme = appearance.theme === "dark" || (appearance.theme === "system" && systemDark) ? "dark" : "light";
+  const appStyle = {
+    "--accent-color": appearance.accentColor || "#147d79",
+    "--app-font-scale": appearance.fontSize === "small" ? "0.94" : appearance.fontSize === "large" ? "1.08" : "1",
+  };
+  const handleSettingsChange = (nextSettings) => {
+    setApplicationSettings(nextSettings);
+    setDisplayPreferences(nextSettings.general);
+  };
 
   const handleViewPatient = async (patientId) => {
     setPatientDetailsLoading(true);
@@ -1365,12 +1395,12 @@ function App() {
   };
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-theme={effectiveTheme} style={appStyle}>
       <aside className="sidebar">
         <div className="sidebar-brand">
-          <div className="brand-icon">✚</div>
+          <div className="brand-icon">{logoDataUrl ? <img src={logoDataUrl} alt="" /> : "✚"}</div>
           <div>
-            <h2>MediCare</h2>
+            <h2>{hospitalName}</h2>
             <p>Hospital Portal</p>
           </div>
         </div>
@@ -1445,7 +1475,7 @@ function App() {
 
           <p className="sidebar-heading">PREFERENCES</p>
 
-          <button className="sidebar-link" disabled>
+          <button className={`sidebar-link ${activePage === "settings" ? "active" : ""}`} onClick={() => setActivePage("settings")}>
             <span className="sidebar-icon">⚙</span> Settings
           </button>
         </div>
@@ -1460,7 +1490,7 @@ function App() {
       <div className="main-content">
       <header className="topbar">
         <div className="topbar-title">
-          <span className="topbar-eyebrow">MEDICARE HOSPITAL PORTAL</span>
+          <span className="topbar-eyebrow">{hospitalName.toLocaleUpperCase()} PORTAL</span>
           <h1>
             {activePage === "dashboard"
               ? "Dashboard"
@@ -1478,6 +1508,8 @@ function App() {
                     ? "Appointment Management"
                   : activePage === "laboratory"
                     ? "Laboratory Management"
+                  : activePage === "settings"
+                    ? "Settings"
                   : "Chat Assistant"}
           </h1>
           <p>
@@ -1497,11 +1529,14 @@ function App() {
                     ? "Book and manage visits using live doctor duty availability"
                   : activePage === "laboratory"
                     ? "Manage test requests, samples, results and released reports"
+                  : activePage === "settings"
+                    ? "Configure hospital preferences and connected local services"
                   : "Ask questions about hospital information"}
           </p>
         </div>
 
         <div className="system-status">
+          <NotificationBell />
           <span className="system-status-dot"></span>
           AI System Online
         </div>
@@ -1511,7 +1546,7 @@ function App() {
         <section className="dashboard-page">
           <div className="dashboard-heading">
             <span className="dashboard-tag">HOSPITAL OVERVIEW</span>
-            <h1>Welcome to MediCare</h1>
+            <h1>Welcome to {hospitalName}</h1>
             <p>
               Your central place to access hospital information and AI assistance.
             </p>
@@ -3536,6 +3571,8 @@ function App() {
         <Appointments />
       ) : activePage === "laboratory" ? (
         <Laboratory />
+      ) : activePage === "settings" ? (
+        <Settings onSettingsChange={handleSettingsChange} />
       ) : (
         <>
       <main className="chat-container">

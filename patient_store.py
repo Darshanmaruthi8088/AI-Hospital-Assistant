@@ -54,6 +54,14 @@ DROPDOWN_OPTIONS = {
 _file_lock = threading.RLock()
 
 
+def _hospital_today() -> date:
+    try:
+        import settings_store
+        return settings_store.hospital_today()
+    except (ImportError, OSError, ValueError, KeyError):
+        return date.today()
+
+
 def _is_blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
@@ -104,7 +112,7 @@ def _serialize_record(record: dict[str, Any]) -> dict[str, Any]:
     birth_value = record.get("Date_of_Birth")
     if not _is_blank(birth_value):
         birth_date = _parse_date("Date_of_Birth", birth_value)
-        today = date.today()
+        today = _hospital_today()
         if birth_date > today:
             raise ValueError("Date_of_Birth cannot be in the future.")
         calculated_age = _calculate_age(birth_date, today)
@@ -250,15 +258,15 @@ def _clean_patient_data(patient_data: dict[str, Any]) -> dict[str, Any]:
 
     birth_date = cleaned.get("Date_of_Birth")
     if birth_date is not None:
-        if birth_date > date.today():
+        if birth_date > _hospital_today():
             raise ValueError("Date_of_Birth cannot be in the future.")
-        calculated_age = _calculate_age(birth_date, date.today())
+        calculated_age = _calculate_age(birth_date, _hospital_today())
         if not 0 <= calculated_age <= 150:
             raise ValueError("Age calculated from Date_of_Birth must be between 0 and 150.")
         cleaned["Age"] = calculated_age
 
     if cleaned.get("Registration_Date") is None:
-        cleaned["Registration_Date"] = date.today()
+        cleaned["Registration_Date"] = _hospital_today()
 
     for field, allowed_values in DROPDOWN_OPTIONS.items():
         value = cleaned.get(field)
@@ -583,7 +591,7 @@ def migrate_patient_ages() -> dict[str, Any]:
     with _file_lock:
         workbook, worksheet = _load_sheet()
         try:
-            today = date.today()
+            today = _hospital_today()
             patient_id_column = HEADERS.index("Patient_ID") + 1
             birth_date_column = HEADERS.index("Date_of_Birth") + 1
             age_column = HEADERS.index("Age") + 1

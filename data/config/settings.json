@@ -1,0 +1,42 @@
+{
+  "general": {
+    "hospitalName": "MediCare Hospital",
+    "logoDataUrl": "",
+    "address": "",
+    "email": "",
+    "contactNumber": "",
+    "timeZone": "Asia/Kolkata",
+    "language": "English",
+    "dateFormat": "DD/MM/YYYY"
+  },
+  "appearance": {
+    "theme": "system",
+    "accentColor": "#147d79",
+    "fontSize": "medium"
+  },
+  "appointments": {
+    "slotDurationMinutes": 30,
+    "tokenReset": "daily",
+    "tokenScope": "doctor",
+    "tokenStartNumber": 1,
+    "bookingLimitDays": 90,
+    "cancellationCutoffHours": 2
+  },
+  "laboratory": {
+    "reportHeader": "LABORATORY REPORT",
+    "reportFooter": "This report presents laboratory data only and does not provide a diagnosis or treatment recommendation.",
+    "requireVerification": true
+  },
+  "ai": {
+    "ollamaModel": "llama3.2:3b",
+    "retrievalChunkCount": 3,
+    "distanceThreshold": 0.65
+  },
+  "notifications": {
+    "appointmentReminders": true,
+    "pendingLabTests": true,
+    "labReportAvailability": true,
+    "staffDutyAlerts": true,
+    "attendanceAlerts": true
+  }
+}

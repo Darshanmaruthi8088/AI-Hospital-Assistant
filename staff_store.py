@@ -149,6 +149,14 @@ LATE_GRACE_MINUTES = 5
 _file_lock = threading.RLock()
 
 
+def _hospital_now() -> datetime:
+    try:
+        import settings_store
+        return settings_store.hospital_now()
+    except (ImportError, OSError, ValueError, KeyError):
+        return datetime.now()
+
+
 def _is_blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
@@ -566,7 +574,7 @@ def _validate_workbook_integrity(workbook: Any) -> None:
 
     assignment_slots: set[tuple[str, str, str]] = set()
     intervals_by_staff: dict[str, list[tuple[datetime, datetime, str]]] = {}
-    now = datetime.now()
+    now = _hospital_now()
     for _, assignment in records_by_sheet[ASSIGNMENTS_SHEET]:
         normalized_staff_id = assignment["Staff_ID"].casefold()
         normalized_shift_id = assignment["Shift_ID"].casefold()
@@ -1184,7 +1192,7 @@ def _future_assignments_for(
         record["Shift_ID"].casefold(): record
         for _, record in _scan_records(workbook, SHIFTS_SHEET)
     }
-    now = datetime.now()
+    now = _hospital_now()
     matches = []
     for _, assignment in _scan_records(workbook, ASSIGNMENTS_SHEET):
         if assignment["Assignment_Status"] == "Cancelled":

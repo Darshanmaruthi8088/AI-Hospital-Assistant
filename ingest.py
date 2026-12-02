@@ -4,8 +4,10 @@
 DATA_FOLDER = Path(__file__).parent / "data" / "raw"
 documents = []
 
-# Read all text files
-for file_path in DATA_FOLDER.glob("*.txt"):
+# Read supported plain-text knowledge documents.
+for file_path in sorted(DATA_FOLDER.iterdir(), key=lambda item: item.name.casefold()):
+    if not file_path.is_file() or file_path.suffix.lower() not in {".txt", ".md"}:
+        continue
     with open(file_path, "r", encoding="utf-8-sig") as file:
         content = file.read()
     documents.append({

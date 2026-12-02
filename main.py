@@ -1,9 +1,9 @@
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from urllib.error import URLError
 from typing import Literal
 import re
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile, File, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -11,6 +11,8 @@ import patient_store
 import staff_store
 import appointment_store
 import lab_store
+import rag_engine
+import settings_store
 from rag_engine import answer_patient_question, answer_question
 
 app = FastAPI(
@@ -38,6 +40,78 @@ app.add_middleware(
 class QuestionRequest(BaseModel):
     question: str = Field(..., min_length=1)
     patient_id: str | None = Field(default=None, min_length=1)
+
+
+class SettingsGeneralRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    hospitalName: str = Field(..., min_length=1, max_length=120)
+    logoDataUrl: str = Field(default="", max_length=700000)
+    address: str = Field(default="", max_length=500)
+    email: str = Field(default="", max_length=254)
+    contactNumber: str = Field(default="", max_length=40)
+    timeZone: Literal["Asia/Kolkata", "UTC", "Asia/Dubai", "Europe/London", "America/New_York", "America/Los_Angeles", "Asia/Singapore"]
+    language: str = Field(default="English", min_length=1, max_length=40)
+    dateFormat: Literal["DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD"]
+
+
+class SettingsAppearanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    theme: Literal["light", "dark", "system"]
+    accentColor: str = Field(..., pattern=r"^#[0-9A-Fa-f]{6}$")
+    fontSize: Literal["small", "medium", "large"]
+
+
+class SettingsAppointmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    slotDurationMinutes: Literal[15, 20, 30, 45, 60]
+    tokenReset: Literal["daily", "never"]
+    tokenScope: Literal["doctor", "hospital"]
+    tokenStartNumber: int = Field(..., ge=1, le=9999)
+    bookingLimitDays: int = Field(..., ge=1, le=365)
+    cancellationCutoffHours: int = Field(..., ge=0, le=168)
+
+
+class SettingsLaboratoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reportHeader: str = Field(..., max_length=300)
+    reportFooter: str = Field(..., max_length=2000)
+    requireVerification: bool
+
+
+class SettingsAIRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ollamaModel: str = Field(..., min_length=1, max_length=120)
+    retrievalChunkCount: int = Field(..., ge=1, le=10)
+    distanceThreshold: float = Field(..., ge=0, le=2)
+
+
+class SettingsNotificationsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    appointmentReminders: bool
+    pendingLabTests: bool
+    labReportAvailability: bool
+    staffDutyAlerts: bool
+    attendanceAlerts: bool
+
+
+class SettingsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    general: SettingsGeneralRequest
+    appearance: SettingsAppearanceRequest
+    appointments: SettingsAppointmentRequest
+    laboratory: SettingsLaboratoryRequest
+    ai: SettingsAIRequest
+    notifications: SettingsNotificationsRequest
+
+
+class SettingsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    settings: SettingsPayload
+
+
+class NotificationsReadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    notification_ids: list[str] = Field(..., min_length=1, max_length=100)
 
 
 class PatientCreateRequest(BaseModel):
@@ -274,6 +348,7 @@ class LabRequestCancelRequest(APIRequestModel):
 
 @app.on_event("startup")
 def initialize_appointment_records():
+    settings_store.initialize_settings()
     appointment_store.initialize_store()
     lab_store.initialize_store()
 
@@ -289,6 +364,238 @@ def home():
 @app.get("/health")
 def health_check():
     return {"status": "healthy"}
+
+
+def _data_file_info(path):
+    exists = path.is_file()
+    return {"name": path.name, "available": exists, "size_bytes": path.stat().st_size if exists else 0}
+
+
+def _data_directory_info(path, label: str):
+    files = [item for item in path.rglob("*") if item.is_file()] if path.exists() else []
+    return {"name": label, "available": path.exists(), "size_bytes": sum(item.stat().st_size for item in files),
+            "file_count": len(files)}
+
+
+def _appointment_modules_available() -> bool:
+    return callable(getattr(appointment_store, "book_appointment", None))
+
+
+def _laboratory_module_available() -> bool:
+    return callable(getattr(lab_store, "list_catalogue", None))
+
+
+@app.get("/settings")
+def read_settings():
+    try:
+        return {
+            "settings": settings_store.get_settings(),
+            "capabilities": {
+                "appointments": _appointment_modules_available(),
+                "laboratory": _laboratory_module_available(),
+                "authentication": False,
+                "roleBasedAccess": False,
+                "backupOperations": False,
+                "recordExports": False,
+            },
+        }
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="Settings storage is unavailable or invalid.") from error
+
+
+@app.put("/settings")
+def update_settings(request: SettingsUpdateRequest):
+    try:
+        settings = settings_store.save_settings(request.settings.model_dump())
+        return {"settings": settings, "message": "Settings saved."}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Settings could not be saved.") from error
+
+
+@app.post("/settings/restore-defaults")
+def restore_settings_defaults():
+    try:
+        return {"settings": settings_store.restore_defaults(), "message": "Default settings restored."}
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Default settings could not be restored.") from error
+
+
+@app.get("/settings/status")
+def settings_system_status():
+    configuration = settings_store.get_settings()
+    try:
+        models = rag_engine.ollama_models()
+        ollama_connected = True
+        ollama_error = None
+    except Exception as error:
+        models, ollama_connected, ollama_error = [], False, str(error)
+    try:
+        knowledge = rag_engine.knowledge_base_status()
+    except Exception as error:
+        knowledge = {"collection_name": "hospital_documents", "document_count": 0,
+                     "chunk_count": 0, "available": False, "error": str(error)}
+    files = [
+        _data_file_info(patient_store.EXCEL_FILE),
+        _data_file_info(staff_store.EXCEL_FILE),
+        _data_file_info(appointment_store.EXCEL_FILE),
+        _data_file_info(lab_store.EXCEL_FILE),
+        _data_file_info(settings_store.SETTINGS_FILE),
+        _data_directory_info(rag_engine.DB_PATH, "ChromaDB vector store"),
+        _data_directory_info(rag_engine.DB_PATH.parent / "raw", "Knowledge source documents"),
+    ]
+    total_bytes = sum(item["size_bytes"] for item in files)
+    return {
+        "application": {"name": "MediCare AI Hospital Assistant", "version": app.version,
+                        "developer": "MediCare project team", "stack": ["React", "Vite", "JavaScript", "CSS", "FastAPI", "Pydantic", "openpyxl", "ChromaDB", "Ollama"]},
+        "backend": {"connected": True, "status": "healthy"},
+        "ai": {"connected": ollama_connected, "model": configuration["ai"]["ollamaModel"],
+               "model_available": configuration["ai"]["ollamaModel"] in models, "available_models": models,
+               "error": ollama_error, "embedding_model": rag_engine.EMBEDDING_MODEL_NAME,
+               "retrieval_chunk_count": configuration["ai"]["retrievalChunkCount"],
+               "distance_threshold": configuration["ai"]["distanceThreshold"]},
+        "knowledge_base": {**knowledge, "rebuild": rag_engine.get_rebuild_status()},
+        "storage": {"files": files, "total_bytes": total_bytes,
+                    "chroma_directory": str(rag_engine.DB_PATH), "backups_available": False,
+                    "export_available": False},
+        "security": {"available": False, "authentication": False, "role_based_access": False,
+                      "message": "Authentication, user accounts, and server-enforced roles are not implemented. Administrative data exports and backups are disabled."},
+    }
+
+
+@app.post("/settings/ai/ollama/test")
+def test_ollama_connection():
+    try:
+        models = rag_engine.ollama_models(timeout=5)
+    except Exception as error:
+        raise HTTPException(status_code=503, detail=f"Could not connect to the local Ollama service: {error}") from error
+    configured = settings_store.get_settings()["ai"]["ollamaModel"]
+    return {"connected": True, "configured_model": configured,
+            "model_available": configured in models, "available_models": models}
+
+
+@app.get("/settings/ai/knowledge/documents")
+def list_knowledge_documents():
+    return {"documents": rag_engine.list_knowledge_documents(), "rebuild": rag_engine.get_rebuild_status()}
+
+
+@app.post("/settings/ai/knowledge/documents", status_code=201)
+async def upload_knowledge_document(file: UploadFile = File(...)):
+    if rag_engine.get_rebuild_status().get("state") in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="Wait for the current embedding rebuild to finish before changing source documents.")
+    filename = Path(file.filename or "").name
+    if not filename or Path(filename).suffix.lower() not in {".txt", ".md"}:
+        raise HTTPException(status_code=400, detail="Upload a plain text .txt or Markdown .md knowledge document.")
+    payload = await file.read(5 * 1024 * 1024 + 1)
+    if not payload or len(payload) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Knowledge documents must be between 1 byte and 5 MB.")
+    try:
+        content = payload.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise HTTPException(status_code=400, detail="Knowledge documents must use UTF-8 text encoding.") from error
+    target = rag_engine.DB_PATH.parent / "raw" / filename
+    if target.exists():
+        raise HTTPException(status_code=409, detail="A knowledge document with that filename already exists.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return {"filename": filename, "size_bytes": len(payload), "message": "Document uploaded. Rebuild embeddings to make it available to the assistant."}
+
+
+@app.delete("/settings/ai/knowledge/documents/{filename}")
+def delete_knowledge_document(filename: str):
+    if rag_engine.get_rebuild_status().get("state") in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="Wait for the current embedding rebuild to finish before changing source documents.")
+    safe_name = Path(filename).name
+    if safe_name != filename or Path(filename).suffix.lower() not in {".txt", ".md"}:
+        raise HTTPException(status_code=400, detail="Invalid knowledge document name.")
+    target = rag_engine.DB_PATH.parent / "raw" / safe_name
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Knowledge document not found.")
+    target.unlink()
+    return {"filename": safe_name, "message": "Document deleted. Rebuild embeddings to remove its indexed content."}
+
+
+@app.post("/settings/ai/knowledge/rebuild")
+def rebuild_knowledge_embeddings(background_tasks: BackgroundTasks):
+    if not rag_engine.queue_knowledge_base_rebuild():
+        return rag_engine.get_rebuild_status()
+    background_tasks.add_task(rag_engine.rebuild_knowledge_base)
+    return rag_engine.get_rebuild_status()
+
+
+def _build_notifications() -> list[dict]:
+    configuration = settings_store.get_settings()["notifications"]
+    current = settings_store.hospital_now()
+    today = current.date()
+    notifications = []
+
+    def add(kind: str, record_id: str, title: str, message: str, moment: datetime):
+        notification_id = f"{kind}:{record_id}:{moment.date().isoformat()}"
+        notifications.append({"id": notification_id, "kind": kind, "record_id": record_id,
+                              "title": title, "message": message,
+                              "created_at": moment.isoformat(timespec="minutes")})
+
+    if configuration["appointmentReminders"]:
+        for item in appointment_store.list_appointments(date_from=today, date_to=today + timedelta(days=1)):
+            if item.get("Status") != "Scheduled":
+                continue
+            moment = datetime.combine(date.fromisoformat(str(item["Appointment_Date"])[:10]),
+                                     time.fromisoformat(str(item["Appointment_Time"])))
+            if current <= moment <= current + timedelta(hours=24):
+                add("appointment", item["Appointment_ID"], "Upcoming appointment",
+                    f"Appointment {item['Appointment_ID']} is scheduled for {moment.strftime('%d %b, %H:%M')}.", moment)
+
+    if configuration["pendingLabTests"] or configuration["labReportAvailability"]:
+        for item in lab_store.list_requests():
+            if configuration["pendingLabTests"] and item.get("Status") in {"Requested", "Sample Collected", "In Progress", "Results Entered", "Sample Rejected", "Recollection Required"}:
+                add("lab-pending", item["Lab_Request_ID"], "Pending laboratory work",
+                    f"Request {item['Lab_Request_ID']} is {item['Status']}.", current)
+            if configuration["labReportAvailability"] and item.get("Status") == "Report Released":
+                released = datetime.fromisoformat(str(item.get("Report_Released_At") or current.isoformat()).replace("Z", "+00:00")).replace(tzinfo=None)
+                add("lab-report", item["Lab_Request_ID"], "Laboratory report available",
+                    f"Report {item['Lab_Request_ID']} has been released.", released)
+
+    attendance = staff_store.list_attendance()
+    attendance_assignments = {str(item.get("Assignment_ID")) for item in attendance if item.get("Attendance_Status") not in {"Absent", "On Leave"}}
+    shifts = {str(item.get("Shift_ID")): item for item in staff_store.list_shifts()}
+    if configuration["staffDutyAlerts"] or configuration["attendanceAlerts"]:
+        for assignment in staff_store.list_duty_assignments():
+            if assignment.get("Assignment_Status") != "Assigned" or str(assignment.get("Duty_Date"))[:10] != today.isoformat():
+                continue
+            shift = shifts.get(str(assignment.get("Shift_ID")))
+            if not shift:
+                continue
+            try:
+                start, end = staff_store._assignment_interval(assignment, shift)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if configuration["staffDutyAlerts"] and start <= current <= end:
+                add("staff-duty", assignment["Assignment_ID"], "Staff duty in progress",
+                    f"Duty assignment {assignment['Assignment_ID']} is active until {end.strftime('%H:%M')}.", start)
+            if configuration["attendanceAlerts"] and start <= current and str(assignment.get("Assignment_ID")) not in attendance_assignments:
+                add("attendance", assignment["Assignment_ID"], "Attendance not recorded",
+                    f"No attendance record is recorded for duty assignment {assignment['Assignment_ID']}.", start)
+
+    read_ids = settings_store.get_notification_state()
+    notifications = sorted(notifications, key=lambda item: item["created_at"], reverse=True)[:100]
+    for item in notifications:
+        item["read"] = item["id"] in read_ids
+    return notifications
+
+
+@app.get("/notifications")
+def list_in_app_notifications(unread_only: bool = False):
+    notifications = _build_notifications()
+    if unread_only:
+        notifications = [item for item in notifications if not item["read"]]
+    return {"notifications": notifications, "unread_count": sum(not item["read"] for item in notifications)}
+
+
+@app.post("/notifications/read")
+def mark_in_app_notifications_read(request: NotificationsReadRequest):
+    settings_store.mark_notifications_read(request.notification_ids)
+    return {"updated": len(request.notification_ids)}
 
 
 @app.get("/patients")
@@ -322,7 +629,9 @@ def search_patient_records(q: str):
 def create_patient(request: PatientCreateRequest):
     try:
         patient_data = request.dict(exclude_unset=True)
-        return patient_store.register_patient(patient_data)
+        created = patient_store.register_patient(patient_data)
+        settings_store.record_audit_event("patient", created.get("Patient_ID", "unknown"), "created")
+        return created
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except OSError as error:
@@ -345,6 +654,7 @@ def update_patient(patient_id: str, request: PatientCreateRequest):
                 status_code=404,
                 detail="Patient not found.",
             )
+        settings_store.record_audit_event("patient", patient_id, "updated")
         return updated_patient
     except ValueError as error:
         raise HTTPException(
@@ -455,7 +765,9 @@ def get_staff_record(staff_id: str):
 @app.post("/staff", status_code=201)
 def create_staff_record(request: StaffCreateRequest):
     try:
-        return staff_store.register_staff(request.model_dump(exclude_unset=True))
+        created = staff_store.register_staff(request.model_dump(exclude_unset=True))
+        settings_store.record_audit_event("staff", created.get("Staff_ID", "unknown"), "created")
+        return created
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except OSError as error:
@@ -474,6 +786,7 @@ def update_staff_record(staff_id: str, request: StaffUpdateRequest):
         )
         if updated_staff is None:
             raise HTTPException(status_code=404, detail="Staff member not found.")
+        settings_store.record_audit_event("staff", staff_id, "updated")
         return updated_staff
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -512,7 +825,9 @@ def get_shift_record(shift_id: str):
 @app.post("/shifts", status_code=201)
 def create_shift_record(request: ShiftCreateRequest):
     try:
-        return staff_store.create_shift(request.model_dump(exclude_unset=True))
+        created = staff_store.create_shift(request.model_dump(exclude_unset=True))
+        settings_store.record_audit_event("shift", created.get("Shift_ID", "unknown"), "created")
+        return created
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except OSError as error:
@@ -531,6 +846,7 @@ def update_shift_record(shift_id: str, request: ShiftUpdateRequest):
         )
         if updated_shift is None:
             raise HTTPException(status_code=404, detail="Shift not found.")
+        settings_store.record_audit_event("shift", shift_id, "updated")
         return updated_shift
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -569,9 +885,11 @@ def get_duty_assignment_record(assignment_id: str):
 @app.post("/duty-assignments", status_code=201)
 def create_duty_assignment_record(request: DutyAssignmentCreateRequest):
     try:
-        return staff_store.create_duty_assignment(
+        created = staff_store.create_duty_assignment(
             request.model_dump(exclude_unset=True)
         )
+        settings_store.record_audit_event("duty_assignment", created.get("Assignment_ID", "unknown"), "created")
+        return created
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except OSError as error:
@@ -615,6 +933,7 @@ def cancel_duty_assignment_record(
                 "could not be flagged for rescheduling."
             ),
         ) from error
+    settings_store.record_audit_event("duty_assignment", assignment_id, "cancelled")
     return assignment
 
 
@@ -646,7 +965,9 @@ def get_attendance_record(attendance_id: str):
 @app.post("/attendance", status_code=201)
 def create_attendance_record(request: AttendanceCreateRequest):
     try:
-        return staff_store.record_attendance(request.model_dump(exclude_unset=True))
+        created = staff_store.record_attendance(request.model_dump(exclude_unset=True))
+        settings_store.record_audit_event("attendance", created.get("Attendance_ID", "unknown"), "created")
+        return created
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except OSError as error:
@@ -673,6 +994,7 @@ def update_attendance_record(
         )
         if updated_attendance is None:
             raise HTTPException(status_code=404, detail="Attendance record not found.")
+        settings_store.record_audit_event("attendance", attendance_id, "corrected")
         return updated_attendance
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -869,7 +1191,9 @@ def create_laboratory_catalogue_test(request: LabCatalogueCreateRequest):
     try:
         payload = request.model_dump()
         payload["Parameters"] = [item.model_dump() for item in request.Parameters]
-        return lab_store.create_catalogue_test(payload)
+        created = lab_store.create_catalogue_test(payload)
+        settings_store.record_audit_event("laboratory_catalogue", created.get("Test_ID", "unknown"), "test_created")
+        return created
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except OSError as error:
@@ -886,6 +1210,7 @@ def update_laboratory_catalogue_test(test_id: str, request: LabCatalogueUpdateRe
         raise HTTPException(status_code=503, detail="Laboratory catalogue storage is unavailable.") from error
     if result is None:
         raise HTTPException(status_code=404, detail="Laboratory test was not found.")
+    settings_store.record_audit_event("laboratory_catalogue", test_id, "test_updated")
     return result
 
 
@@ -899,6 +1224,7 @@ def add_laboratory_test_parameter(test_id: str, request: LabParameterRequest):
         raise HTTPException(status_code=503, detail="Laboratory catalogue storage is unavailable.") from error
     if result is None:
         raise HTTPException(status_code=404, detail="Laboratory test was not found.")
+    settings_store.record_audit_event("laboratory_catalogue", test_id, "parameter_added")
     return result
 
 
@@ -915,6 +1241,7 @@ def update_laboratory_test_parameter(test_id: str, parameter_id: str, request: L
         raise HTTPException(status_code=503, detail="Laboratory catalogue storage is unavailable.") from error
     if result is None:
         raise HTTPException(status_code=404, detail="Laboratory test or parameter was not found.")
+    settings_store.record_audit_event("laboratory_catalogue", f"{test_id}/{parameter_id}", "parameter_updated")
     return result
 
 

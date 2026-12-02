@@ -16,6 +16,7 @@ import appointment_store
 import main
 import patient_store
 import staff_store
+import settings_store
 
 
 class AppointmentStoreTests(unittest.TestCase):
@@ -119,6 +120,31 @@ class AppointmentStoreTests(unittest.TestCase):
                 workbook[appointment_store.SHEET_NAME].cell(row=1, column=column).value
                 for column in range(1, len(appointment_store.HEADERS) + 1)
             )
+        finally:
+            workbook.close()
+
+    def test_legacy_workbook_migration_keeps_booked_time_and_assigns_existing_duration(self):
+        from openpyxl import Workbook, load_workbook
+
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = appointment_store.SHEET_NAME
+        worksheet.append(appointment_store.LEGACY_HEADERS)
+        worksheet.append([
+            "APT-LEGACY-001", "PAT-001", "DOC-001", "Cardiology", self.day.isoformat(), "09:30",
+            "Legacy visit", "Scheduled", 1, "DA-001", "2026-12-01 08:00:00", "2026-12-01 08:00:00",
+            None, None, False, None, "[]",
+        ])
+        workbook.save(appointment_store.EXCEL_FILE)
+        workbook.close()
+
+        appointment_store.initialize_store()
+        migrated = appointment_store.get_appointment("APT-LEGACY-001")
+        workbook = load_workbook(appointment_store.EXCEL_FILE, read_only=True, data_only=True)
+        try:
+            self.assertEqual(migrated["Appointment_Time"], "09:30")
+            self.assertEqual(migrated["Duration_Minutes"], 30)
+            self.assertEqual(workbook[appointment_store.SHEET_NAME].cell(row=1, column=len(appointment_store.HEADERS)).value, "Duration_Minutes")
         finally:
             workbook.close()
         self.assertEqual(actual_headers, appointment_store.HEADERS)
@@ -268,6 +294,42 @@ class AppointmentStoreTests(unittest.TestCase):
         self.assertEqual(response["validation_status"], "structured")
         self.assertIn("09:00", response["answer"])
         self.assertIn("live duty assignments", response["sources"][0]["filename"].casefold())
+
+    def test_settings_control_new_duration_tokens_horizon_and_cancellation_without_changing_old_slots(self):
+        with tempfile.TemporaryDirectory() as config_dir:
+            config_path = Path(config_dir)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(settings_store, "CONFIG_DIR", config_path))
+                stack.enter_context(patch.object(settings_store, "SETTINGS_FILE", config_path / "settings.json"))
+                stack.enter_context(patch.object(settings_store, "AUDIT_FILE", config_path / "settings_audit.json"))
+                settings_store.initialize_settings()
+                settings_store.save_settings({"appointments": {
+                    "slotDurationMinutes": 20,
+                    "tokenStartNumber": 5,
+                    "cancellationCutoffHours": 168,
+                }})
+                first = appointment_store.book_appointment(self._booking(slot="09:00"))
+                second = appointment_store.book_appointment(self._booking(patient_id="PAT-002", slot="09:20"))
+                self.assertEqual(first["Duration_Minutes"], 20)
+                self.assertEqual(first["Token_Number"], 5)
+                self.assertEqual(second["Token_Number"], 6)
+
+                settings_store.save_settings({"appointments": {"slotDurationMinutes": 45}})
+                unchanged = appointment_store.get_appointment(first["Appointment_ID"])
+                self.assertEqual(unchanged["Appointment_Time"], "09:00")
+                self.assertEqual(unchanged["Duration_Minutes"], 20)
+                openings = appointment_store.get_available_slots(
+                    "DOC-001", self.day, patient_id="PAT-001", exclude_appointment_id=first["Appointment_ID"]
+                )
+                self.assertEqual(openings["duration_minutes"], 20)
+                self.assertIn("10:00", [item["time"] for item in openings["slots"]])
+                with self.assertRaisesRegex(ValueError, "cannot be cancelled within 168 hours"):
+                    appointment_store.cancel_appointment(
+                        first["Appointment_ID"], cancelled_by="Test desk", cancellation_reason="test"
+                    )
+                settings_store.save_settings({"appointments": {"bookingLimitDays": 1, "cancellationCutoffHours": 0}})
+                with self.assertRaisesRegex(ValueError, "up to 1 days in advance"):
+                    appointment_store.book_appointment(self._booking(patient_id="PAT-002", slot="10:00"))
 
 
 class AppointmentApiTests(unittest.TestCase):

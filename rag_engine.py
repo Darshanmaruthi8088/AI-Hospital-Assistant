@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import re
+import threading
 import urllib.request
 
 import chromadb
@@ -8,7 +9,8 @@ from sentence_transformers import SentenceTransformer
 
 EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 OLLAMA_MODEL_NAME = "llama3.2:3b"
-OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_BASE_URL = "http://localhost:11434"
+OLLAMA_URL = f"{OLLAMA_BASE_URL}/api/generate"
 DISTANCE_THRESHOLD = 0.65
 N_RESULTS = 3
 DB_PATH = Path(__file__).parent / "data" / "chroma_db"
@@ -17,6 +19,133 @@ _CITATION_PATTERN = re.compile(r"\[(S\d+)\]", re.IGNORECASE)
 
 _model = None
 _collection = None
+_rebuild_lock = threading.RLock()
+_rebuild_status = {"state": "idle", "progress": 0, "message": "No rebuild has been requested.", "error": None}
+
+
+def _ai_settings() -> dict:
+    try:
+        import settings_store
+        return settings_store.get_settings()["ai"]
+    except (ImportError, OSError, ValueError, KeyError):
+        return {"ollamaModel": OLLAMA_MODEL_NAME, "retrievalChunkCount": N_RESULTS,
+                "distanceThreshold": DISTANCE_THRESHOLD}
+
+
+def list_knowledge_documents() -> list[dict]:
+    folder = DB_PATH.parent / "raw"
+    folder.mkdir(parents=True, exist_ok=True)
+    return [
+        {"filename": path.name, "size_bytes": path.stat().st_size,
+         "modified_at": path.stat().st_mtime}
+        for path in sorted(folder.iterdir(), key=lambda item: item.name.casefold())
+        if path.is_file() and path.suffix.lower() in {".txt", ".md"}
+    ]
+
+
+def get_rebuild_status() -> dict:
+    with _rebuild_lock:
+        return dict(_rebuild_status)
+
+
+def queue_knowledge_base_rebuild() -> bool:
+    with _rebuild_lock:
+        if _rebuild_status["state"] in {"queued", "running"}:
+            return False
+        _rebuild_status.update(state="queued", progress=1, message="Knowledge base rebuild queued.", error=None)
+        return True
+
+
+def ollama_models(timeout: float = 2.5) -> list[str]:
+    request = urllib.request.Request(f"{OLLAMA_BASE_URL}/api/tags", headers={"Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    return sorted({str(item.get("name", "")).strip() for item in payload.get("models", []) if item.get("name")})
+
+
+def knowledge_base_status() -> dict:
+    documents = list_knowledge_documents()
+    try:
+        client = chromadb.PersistentClient(path=str(DB_PATH))
+        collection = client.get_collection(name="hospital_documents")
+        chunk_count = collection.count()
+    except Exception as error:
+        return {"collection_name": "hospital_documents", "document_count": len(documents),
+                "chunk_count": 0, "available": False, "error": str(error)}
+    return {"collection_name": "hospital_documents", "document_count": len(documents),
+            "chunk_count": chunk_count, "available": True, "error": None}
+
+
+def rebuild_knowledge_base() -> None:
+    """Re-embed supported local text files and replace the document collection."""
+    global _model, _collection
+    with _rebuild_lock:
+        if _rebuild_status["state"] == "running":
+            return
+        _rebuild_status.update(state="running", progress=2, message="Reading knowledge base files.", error=None)
+    try:
+        documents = []
+        folder = DB_PATH.parent / "raw"
+        folder.mkdir(parents=True, exist_ok=True)
+        for path in sorted(folder.iterdir(), key=lambda item: item.name.casefold()):
+            if path.is_file() and path.suffix.lower() in {".txt", ".md"}:
+                documents.append({"filename": path.name, "content": path.read_text(encoding="utf-8-sig")})
+        chunks = []
+        for document in documents:
+            content = document["content"]
+            offset = 0
+            document_chunk_index = 0
+            while offset < len(content):
+                chunks.append({"filename": document["filename"], "chunk_index": document_chunk_index,
+                               "text": content[offset:offset + 300]})
+                offset += 250
+                document_chunk_index += 1
+        with _rebuild_lock:
+            _rebuild_status.update(progress=15, message=f"Embedding {len(chunks)} text chunks.")
+        if chunks:
+            model = _model or SentenceTransformer(EMBEDDING_MODEL_NAME, device="cpu")
+            embeddings = []
+            batch_size = 32
+            for offset in range(0, len(chunks), batch_size):
+                batch = chunks[offset:offset + batch_size]
+                vectors = model.encode([chunk["text"] for chunk in batch], convert_to_numpy=True, show_progress_bar=False)
+                embeddings.extend(vectors.tolist())
+                progress = 15 + int(60 * min(offset + len(batch), len(chunks)) / len(chunks))
+                with _rebuild_lock:
+                    _rebuild_status.update(progress=progress,
+                                           message=f"Embedding chunks {min(offset + len(batch), len(chunks))} of {len(chunks)}.")
+        else:
+            model, embeddings = _model, []
+        client = chromadb.PersistentClient(path=str(DB_PATH))
+        staged_name = "hospital_documents_rebuild"
+        try:
+            client.delete_collection(staged_name)
+        except Exception:
+            pass
+        staged = client.create_collection(name=staged_name, metadata={"hnsw:space": "cosine"})
+        if chunks:
+            staged.add(
+                ids=[f"{item['filename']}::{index}" for index, item in enumerate(chunks)],
+                documents=[item["text"] for item in chunks],
+                metadatas=[{"filename": item["filename"], "chunk_index": item["chunk_index"]} for item in chunks],
+                embeddings=embeddings,
+            )
+        with _rebuild_lock:
+            _rebuild_status.update(progress=85, message="Replacing the active ChromaDB collection.")
+        try:
+            client.delete_collection("hospital_documents")
+        except Exception:
+            pass
+        staged.modify(name="hospital_documents")
+        _model = model
+        _collection = client.get_collection(name="hospital_documents")
+        with _rebuild_lock:
+            _rebuild_status.update(state="complete", progress=100,
+                                   message=f"Indexed {len(documents)} documents into {len(chunks)} chunks.", error=None)
+    except Exception as error:
+        with _rebuild_lock:
+            _rebuild_status.update(state="error", progress=0, message="Knowledge base rebuild failed.", error=str(error))
+        raise
 
 
 def _get_resources():
@@ -35,8 +164,9 @@ def _get_resources():
 
 
 def _call_ollama(prompt: str, *, json_mode: bool = False) -> str:
+    model_name = _ai_settings().get("ollamaModel", OLLAMA_MODEL_NAME)
     payload = {
-        "model": OLLAMA_MODEL_NAME,
+        "model": model_name,
         "prompt": prompt,
         "stream": False,
     }
@@ -406,15 +536,17 @@ def answer_question(question: str) -> dict:
         )
 
     query_embedding = model.encode(query, convert_to_numpy=True).tolist()
+    ai_settings = _ai_settings()
+    result_count = min(int(ai_settings.get("retrievalChunkCount", N_RESULTS)), collection.count())
     results = collection.query(
         query_embeddings=[query_embedding],
-        n_results=min(N_RESULTS, collection.count()),
+        n_results=result_count,
     )
     distances = results["distances"][0]
     relevant_indices = [
         index
         for index, distance in enumerate(distances)
-        if distance <= DISTANCE_THRESHOLD
+        if distance <= float(ai_settings.get("distanceThreshold", DISTANCE_THRESHOLD))
     ]
     if not relevant_indices:
         return _result(

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import base64
+import struct
+import zlib
 from datetime import date, datetime, time
 from pathlib import Path
 from unittest.mock import patch
 
 import lab_store
+import settings_store
 
 
 class LaboratoryStoreTests(unittest.TestCase):
@@ -16,6 +20,17 @@ class LaboratoryStoreTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.original_path = lab_store.EXCEL_FILE
         lab_store.EXCEL_FILE = Path(self.temp_dir.name) / "hospital_lab_management.xlsx"
+        config_dir = Path(self.temp_dir.name) / "config"
+        self.settings_patches = [
+            patch.object(settings_store, "CONFIG_DIR", config_dir),
+            patch.object(settings_store, "SETTINGS_FILE", config_dir / "settings.json"),
+            patch.object(settings_store, "AUDIT_FILE", config_dir / "settings_audit.json"),
+            patch.object(settings_store, "NOTIFICATION_STATE_FILE", config_dir / "notification_state.json"),
+        ]
+        for mocked in self.settings_patches:
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        settings_store.initialize_settings()
         self.staff = {
             "D1": {"Staff_ID": "D1", "Full_Name": "Dr Demo", "Role": "Doctor", "Employment_Status": "Active", "Department": "Medicine"},
             "D2": {"Staff_ID": "D2", "Full_Name": "Dr Verifier", "Role": "Doctor", "Employment_Status": "Active", "Department": "Medicine"},
@@ -111,6 +126,37 @@ class LaboratoryStoreTests(unittest.TestCase):
         self.assertIn(b"140", pdf)
         with self.assertRaisesRegex(ValueError, "(?i)released"):
             lab_store.collect_samples(request["Lab_Request_ID"], collected_by="A1", assigned_technician_id="T1")
+
+    def test_report_settings_can_allow_unverified_release_and_brand_the_pdf(self):
+        def png_chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+        png = (b"\x89PNG\r\n\x1a\n" +
+               png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) +
+               png_chunk(b"IDAT", zlib.compress(b"\x00\xff\x10\x20")) +
+               png_chunk(b"IEND", b""))
+        logo_data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        settings_store.save_settings({
+            "general": {"hospitalName": "North Star Hospital", "address": "42 Cedar Road",
+                        "email": "care@example.org", "contactNumber": "+91 90000 11111",
+                        "logoDataUrl": logo_data_url},
+            "laboratory": {"reportHeader": "APPROVED LAB RESULTS", "reportFooter": "Contact the laboratory for questions.",
+                           "requireVerification": False},
+        })
+        request = self.create_glucose_request()
+        self.collect_and_start(request)
+        self.enter_glucose(request)
+        released = lab_store.release_report(request["Lab_Request_ID"], released_by="D1")
+        self.assertEqual(released["Status"], "Report Released")
+        self.assertFalse(released["Verified_By"])
+        report = lab_store.get_report_pdf(request["Lab_Request_ID"])
+        self.assertIn(b"North Star Hospital", report)
+        self.assertIn(b"APPROVED LAB RESULTS", report)
+        self.assertIn(b"42 Cedar Road", report)
+        self.assertIn(b"care@example.org", report)
+        self.assertIn(b"Contact the laboratory for questions.", report)
+        self.assertIn(b"/Subtype /Image", report)
+        self.assertIn(b"/HospitalLogo Do", report)
 
     def test_numeric_low_and_within_range_flags(self):
         for value, expected in (("68", "Low"), ("99", "Within Range")):

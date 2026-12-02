@@ -46,7 +46,9 @@ HEADERS = (
     "Reschedule_Required",
     "Reschedule_Reason",
     "History_JSON",
+    "Duration_Minutes",
 )
+LEGACY_HEADERS = HEADERS[:-1]
 STATUSES = frozenset(
     {
         "Scheduled",
@@ -59,6 +61,36 @@ STATUSES = frozenset(
 )
 APPOINTMENT_DURATION = timedelta(minutes=30)
 APPOINTMENT_DURATION_MINUTES = 30
+
+
+def _appointment_settings() -> dict[str, Any]:
+    try:
+        import settings_store
+        return settings_store.get_settings()["appointments"]
+    except (ImportError, OSError, ValueError, KeyError):
+        return {"slotDurationMinutes": 30, "bookingLimitDays": 90,
+                "cancellationCutoffHours": 0, "tokenReset": "daily",
+                "tokenScope": "doctor", "tokenStartNumber": 1}
+
+
+def _duration() -> timedelta:
+    return timedelta(minutes=int(_appointment_settings().get("slotDurationMinutes", 30)))
+
+
+def _duration_minutes() -> int:
+    return int(_duration().total_seconds() // 60)
+
+
+def _hospital_now() -> datetime:
+    try:
+        import settings_store
+        return settings_store.hospital_now()
+    except (ImportError, OSError, ValueError, KeyError):
+        return datetime.now()
+
+
+def _hospital_today() -> date:
+    return _hospital_now().date()
 _file_lock = threading.RLock()
 
 
@@ -94,7 +126,7 @@ def _parse_time(value: Any, field: str = "Appointment_Time") -> time:
         except (TypeError, ValueError) as error:
             raise ValueError(f"{field} must be a valid time.") from error
     if parsed.second or parsed.microsecond:
-        raise ValueError(f"{field} must be an exact 30-minute slot.")
+        raise ValueError(f"{field} must use whole-minute precision.")
     return parsed
 
 
@@ -186,6 +218,25 @@ def initialize_store() -> Path:
                 _save_workbook(workbook)
             finally:
                 workbook.close()
+
+        migration_workbook = load_workbook(EXCEL_FILE)
+        try:
+            worksheet = migration_workbook[SHEET_NAME] if SHEET_NAME in migration_workbook.sheetnames else None
+            if worksheet is not None:
+                existing_headers = tuple(worksheet.cell(row=1, column=column).value for column in range(1, len(LEGACY_HEADERS) + 1))
+                extra_values = [worksheet.cell(row=1, column=column).value for column in range(len(LEGACY_HEADERS) + 1, worksheet.max_column + 1)]
+                if existing_headers == LEGACY_HEADERS and all(value in (None, "") for value in extra_values):
+                    duration_column = len(HEADERS)
+                    worksheet.cell(row=1, column=duration_column, value="Duration_Minutes")
+                    for row_number in range(2, worksheet.max_row + 1):
+                        row_values = [worksheet.cell(row=row_number, column=column).value for column in range(1, len(LEGACY_HEADERS) + 1)]
+                        if any(value is not None and (not isinstance(value, str) or value.strip()) for value in row_values):
+                            worksheet.cell(row=row_number, column=duration_column, value=APPOINTMENT_DURATION_MINUTES)
+                    worksheet.column_dimensions[worksheet.cell(row=1, column=duration_column).column_letter].width = 19
+                    worksheet.auto_filter.ref = f"A1:{worksheet.cell(row=1, column=duration_column).column_letter}1"
+                    _save_workbook(migration_workbook)
+        finally:
+            migration_workbook.close()
 
         workbook = load_workbook(EXCEL_FILE, read_only=True, data_only=True)
         try:
@@ -296,7 +347,7 @@ def list_appointments(
             "Doctor_Department": doctor.get("Department"),
             "Can_Mark_No_Show": (
                 record.get("Status") == "Scheduled"
-                and datetime.now() >= _appointment_interval(record)[1]
+                and _hospital_now() >= _appointment_interval(record)[1]
             ),
         }
         if needle:
@@ -404,8 +455,11 @@ def _clean_booking_fields(data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Appointments cannot be booked for an Inactive patient.")
 
     start = datetime.combine(appointment_date, appointment_time)
-    if start < datetime.now():
+    if start < _hospital_now():
         raise ValueError("Appointments cannot be booked in the past.")
+    booking_limit_days = int(_appointment_settings().get("bookingLimitDays", 90))
+    if appointment_date > _hospital_today() + timedelta(days=booking_limit_days):
+        raise ValueError(f"Appointments can only be booked up to {booking_limit_days} days in advance.")
     return {
         "Patient_ID": str(patient.get("Patient_ID") or patient_id).strip(),
         "Doctor_ID": str(doctor.get("Staff_ID") or doctor_id).strip(),
@@ -421,7 +475,7 @@ def _appointment_interval(record: dict[str, Any]) -> tuple[datetime, datetime]:
         _parse_date(record["Appointment_Date"]),
         _parse_time(record["Appointment_Time"]),
     )
-    return start, start + APPOINTMENT_DURATION
+    return start, start + timedelta(minutes=int(record.get("Duration_Minutes") or _duration_minutes()))
 
 
 def _available_slots_unlocked(
@@ -434,11 +488,11 @@ def _available_slots_unlocked(
 ) -> dict[str, Any]:
     doctor = _active_doctor(doctor_id)
     day = _parse_date(appointment_date)
-    if day < date.today():
+    if day < _hospital_today():
         raise ValueError("Availability cannot be checked for a past date.")
     day_start = datetime.combine(day, time.min)
     day_end = day_start + timedelta(days=1)
-    now = datetime.now()
+    now = _hospital_now()
 
     assignments = staff_store.list_duty_assignments()
     shifts = {
@@ -448,6 +502,11 @@ def _available_slots_unlocked(
     records = existing_appointments
     if records is None:
         records = _read_records_unlocked()
+    excluded = next((record for record in records
+                     if _id_key(record.get("Appointment_ID")) == _id_key(exclude_appointment_id)), None)
+    duration = (timedelta(minutes=int(excluded.get("Duration_Minutes") or _duration_minutes()))
+                if excluded else _duration())
+    duration_minutes = int(duration.total_seconds() // 60)
 
     slots: dict[str, dict[str, Any]] = {}
     for assignment in assignments:
@@ -466,8 +525,8 @@ def _available_slots_unlocked(
             continue
 
         candidate_start = duty_start
-        while candidate_start + APPOINTMENT_DURATION <= duty_end:
-            candidate_end = candidate_start + APPOINTMENT_DURATION
+        while candidate_start + duration <= duty_end:
+            candidate_end = candidate_start + duration
             if (
                 candidate_start.date() == day
                 and candidate_start >= day_start
@@ -502,14 +561,14 @@ def _available_slots_unlocked(
                             "duty_assignment_id": assignment.get("Assignment_ID"),
                         },
                     )
-            candidate_start += APPOINTMENT_DURATION
+            candidate_start += duration
 
     return {
         "doctor_id": doctor.get("Staff_ID"),
         "doctor_name": doctor.get("Full_Name"),
         "department": doctor.get("Department"),
         "appointment_date": day.isoformat(),
-        "duration_minutes": APPOINTMENT_DURATION_MINUTES,
+        "duration_minutes": duration_minutes,
         "slots": [slots[key] for key in sorted(slots)],
     }
 
@@ -521,7 +580,7 @@ def get_available_slots(
     patient_id: str | None = None,
     exclude_appointment_id: str | None = None,
 ) -> dict[str, Any]:
-    """Return 30-minute openings inside the doctor's active assigned shifts."""
+    """Return configured-duration openings inside the doctor's active assigned shifts."""
     day = _parse_date(appointment_date)
     if patient_id:
         _validate_patient(patient_id)
@@ -562,7 +621,7 @@ def _history_event(
 ) -> dict[str, Any]:
     return {
         "action": action,
-        "at": datetime.now().isoformat(timespec="seconds"),
+        "at": _hospital_now().isoformat(timespec="seconds"),
         "actor": actor,
         "reason": reason,
         "details": details or {},
@@ -617,17 +676,21 @@ def _history_details(record: dict[str, Any]) -> dict[str, Any]:
         "Token_Number": record.get("Token_Number"),
         "Duty_Assignment_ID": record.get("Duty_Assignment_ID"),
         "Status": record.get("Status"),
+        "Duration_Minutes": record.get("Duration_Minutes") or _duration_minutes(),
     }
 
 
 def _used_tokens(records: list[dict[str, Any]], doctor_id: str, day: date) -> set[int]:
     used: set[int] = set()
+    configuration = _appointment_settings()
+    daily_reset = configuration.get("tokenReset", "daily") == "daily"
+    doctor_scope = configuration.get("tokenScope", "doctor") == "doctor"
 
     def include(snapshot: dict[str, Any]) -> None:
         if (
-            _id_key(snapshot.get("Doctor_ID")) == _id_key(doctor_id)
-            and snapshot.get("Appointment_Date")
-            and _parse_date(snapshot["Appointment_Date"]) == day
+            (not doctor_scope or _id_key(snapshot.get("Doctor_ID")) == _id_key(doctor_id))
+            and (not daily_reset or (snapshot.get("Appointment_Date")
+                 and _parse_date(snapshot["Appointment_Date"]) == day))
         ):
             try:
                 token = int(snapshot.get("Token_Number"))
@@ -653,7 +716,7 @@ def _used_tokens(records: list[dict[str, Any]], doctor_id: str, day: date) -> se
 
 def _next_token(records: list[dict[str, Any]], doctor_id: str, day: date) -> int:
     used = _used_tokens(records, doctor_id, day)
-    token = max(used, default=0) + 1
+    token = max(used, default=int(_appointment_settings().get("tokenStartNumber", 1)) - 1) + 1
     while token in used:
         token += 1
     return token
@@ -677,7 +740,7 @@ def _available_slot_for_booking(
         if slot["time"] == requested:
             return slot
     raise ValueError(
-        "That 30-minute slot is unavailable. Choose an open slot within the doctor's assigned duty hours."
+        f"That {availability['duration_minutes']}-minute slot is unavailable. Choose an open slot within the doctor's assigned duty hours."
     )
 
 
@@ -688,7 +751,7 @@ def book_appointment(data: dict[str, Any]) -> dict[str, Any]:
         records = _read_records_unlocked()
         slot = _available_slot_for_booking(fields, records)
         appointment_id = _new_appointment_id(_existing_ids(records))
-        now = datetime.now().isoformat(timespec="seconds")
+        now = _hospital_now().isoformat(timespec="seconds")
         history = [
             _history_event(
                 "Booked",
@@ -705,6 +768,7 @@ def book_appointment(data: dict[str, Any]) -> dict[str, Any]:
                     ),
                     "Status": "Scheduled",
                     "Duty_Assignment_ID": slot["duty_assignment_id"],
+                    "Duration_Minutes": _duration_minutes(),
                 },
             )
         ]
@@ -727,6 +791,7 @@ def book_appointment(data: dict[str, Any]) -> dict[str, Any]:
             "Reschedule_Required": False,
             "Reschedule_Reason": None,
             "History_JSON": history,
+            "Duration_Minutes": _duration_minutes(),
         }
         _append_record(record)
     return get_appointment(appointment_id) or _serialize_record(record)
@@ -736,7 +801,7 @@ def reschedule_appointment(
     appointment_id: str,
     data: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Move a Scheduled appointment to another open 30-minute doctor slot."""
+    """Move a Scheduled appointment to another open slot of its stored duration."""
     actor = _clean_identifier(data.get("Rescheduled_By"), "Rescheduled_By")
     reason = _clean_identifier(data.get("Reschedule_Reason"), "Reschedule_Reason")
     fields = _clean_booking_fields(
@@ -790,6 +855,7 @@ def reschedule_appointment(
                         "Token_Number": next_token,
                         "Duty_Assignment_ID": slot["duty_assignment_id"],
                         "Status": "Scheduled",
+                        "Duration_Minutes": target.get("Duration_Minutes") or _duration_minutes(),
                     },
                 },
             )
@@ -806,12 +872,13 @@ def reschedule_appointment(
             "Token_Number": next_token,
             "Duty_Assignment_ID": slot["duty_assignment_id"],
             "Created_At": target.get("Created_At"),
-            "Updated_At": datetime.now().isoformat(timespec="seconds"),
+            "Updated_At": _hospital_now().isoformat(timespec="seconds"),
             "Cancelled_By": None,
             "Cancellation_Reason": None,
             "Reschedule_Required": False,
             "Reschedule_Reason": None,
             "History_JSON": history,
+            "Duration_Minutes": target.get("Duration_Minutes") or _duration_minutes(),
         }
         _update_record(updated)
     return get_appointment(appointment_id)
@@ -835,12 +902,17 @@ def cancel_appointment(
             return None
         if target["Status"] != "Scheduled":
             raise ValueError("Only Scheduled appointments can be cancelled.")
+        cutoff_hours = int(_appointment_settings().get("cancellationCutoffHours", 0))
+        if cutoff_hours:
+            start = datetime.combine(_parse_date(target["Appointment_Date"]), _parse_time(target["Appointment_Time"]))
+            if start - _hospital_now() < timedelta(hours=cutoff_hours):
+                raise ValueError(f"Appointments cannot be cancelled within {cutoff_hours} hours of their start time.")
         target["Status"] = "Cancelled"
         target["Cancelled_By"] = actor
         target["Cancellation_Reason"] = reason
         target["Reschedule_Required"] = False
         target["Reschedule_Reason"] = None
-        target["Updated_At"] = datetime.now().isoformat(timespec="seconds")
+        target["Updated_At"] = _hospital_now().isoformat(timespec="seconds")
         target.setdefault("History", []).append(
             _history_event(
                 "Cancelled",
@@ -887,10 +959,10 @@ def update_appointment_status(
             raise ValueError(f"Cannot change appointment status from {current_status} to {next_status}.")
         if next_status == "No Show":
             _, appointment_end = _appointment_interval(target)
-            if datetime.now() < appointment_end:
-                raise ValueError("An appointment can be marked No Show after its 30-minute slot has ended.")
+            if _hospital_now() < appointment_end:
+                raise ValueError(f"An appointment can be marked No Show after its {_appointment_interval(target)[1] - _appointment_interval(target)[0]} slot has ended.")
         target["Status"] = next_status
-        target["Updated_At"] = datetime.now().isoformat(timespec="seconds")
+        target["Updated_At"] = _hospital_now().isoformat(timespec="seconds")
         target.setdefault("History", []).append(
             _history_event(
                 "Status Updated",
@@ -928,7 +1000,7 @@ def flag_assignment_cancellation(assignment_id: str, reason: str) -> int:
                     continue
                 record["Reschedule_Required"] = True
                 record["Reschedule_Reason"] = cancellation_reason
-                record["Updated_At"] = datetime.now().isoformat(timespec="seconds")
+                record["Updated_At"] = _hospital_now().isoformat(timespec="seconds")
                 record.setdefault("History", []).append(
                     _history_event(
                         "Reschedule Required",
@@ -984,9 +1056,9 @@ def answer_appointment_question(question: str, patient_id: str | None = None) ->
     if iso_date_match:
         selected_date = _parse_date(iso_date_match.group(0))
     elif re.search(r"\btoday\b", lowered):
-        selected_date = date.today()
+        selected_date = _hospital_today()
     elif re.search(r"\btomorrow\b", lowered):
-        selected_date = date.today() + timedelta(days=1)
+        selected_date = _hospital_today() + timedelta(days=1)
 
     if appointment_id_match:
         record = get_appointment(appointment_id_match.group(0))
@@ -1025,7 +1097,7 @@ def answer_appointment_question(question: str, patient_id: str | None = None) ->
         slots = availability["slots"]
         if not slots:
             answer = (
-                f"{availability['doctor_name']} has no open 30-minute appointment slots on "
+                f"{availability['doctor_name']} has no open {availability['duration_minutes']}-minute appointment slots on "
                 f"{selected_date.isoformat()} within assigned active duty hours."
             )
         else:
@@ -1061,7 +1133,7 @@ def answer_appointment_question(question: str, patient_id: str | None = None) ->
         status=selected_status,
     )
     if not selected_date and not patient_id and not doctor_matches and not department_matches:
-        today = date.today()
+        today = _hospital_today()
         records = [
             record for record in records
             if record["Appointment_Date"] >= today.isoformat()

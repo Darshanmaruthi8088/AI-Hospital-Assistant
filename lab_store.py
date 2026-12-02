@@ -8,6 +8,7 @@ The configured catalogue ranges and prices are marked as demonstration data.
 from __future__ import annotations
 
 import json
+import base64
 import math
 import os
 import re
@@ -83,6 +84,18 @@ REQUEST_STATUSES = frozenset({
 PRIORITIES = frozenset({"Routine", "Urgent", "STAT"})
 _file_lock = threading.RLock()
 
+
+def _hospital_now() -> datetime:
+    try:
+        import settings_store
+        return settings_store.hospital_now()
+    except (ImportError, OSError, ValueError, KeyError):
+        return datetime.now()
+
+
+def _hospital_today() -> date:
+    return _hospital_now().date()
+
 # All seed prices and ranges are demonstration values, not clinical guidance.
 _SEED_TESTS = [
     ("CBC", "Complete Blood Count (CBC)", "Hematology", "EDTA Whole Blood", 350, "No fasting required.", 4),
@@ -142,7 +155,7 @@ def _parse_date(value: Any, field: str) -> date:
 
 def _parse_datetime(value: Any, field: str, *, default_now: bool = False) -> datetime:
     if value in (None, "") and default_now:
-        return datetime.now().replace(microsecond=0)
+        return _hospital_now().replace(microsecond=0)
     if isinstance(value, datetime):
         parsed = value
     else:
@@ -340,7 +353,7 @@ def _add_audit(workbook: Any, request_id: str, entity_type: str, entity_id: str,
         "Entity_ID": entity_id,
         "Action": action,
         "Actor_ID": actor,
-        "Timestamp": datetime.now().replace(microsecond=0).isoformat(sep=" "),
+        "Timestamp": _hospital_now().replace(microsecond=0).isoformat(sep=" "),
         "Details_JSON": json.dumps(details or {}, ensure_ascii=False),
     })
 
@@ -392,7 +405,7 @@ def _is_on_duty(staff_id: str, moment: datetime) -> bool:
 
 def list_technician_availability(on_date: date | str | None = None,
                                  at_time: time | str | None = None) -> list[dict[str, Any]]:
-    day = _parse_date(on_date, "on_date") if on_date else date.today()
+    day = _parse_date(on_date, "on_date") if on_date else _hospital_today()
     parsed_time: time | None = None
     if at_time:
         try:
@@ -742,7 +755,7 @@ def create_request(data: dict[str, Any]) -> dict[str, Any]:
                     raise ValueError(f"Test {test_id} has no configured parameters.")
             records = _read_sheet(workbook, REQUESTS_SHEET)
             request_id = _next_id("LAB", [row.get("Lab_Request_ID") for row in records])
-            now = datetime.now().replace(microsecond=0).isoformat(sep=" ")
+            now = _hospital_now().replace(microsecond=0).isoformat(sep=" ")
             row = {
                 "Lab_Request_ID": request_id,
                 "Patient_ID": patient_id,
@@ -854,7 +867,7 @@ def _set_request_cell(workbook: Any, row_number: int, field: str, value: Any) ->
 
 def reject_sample(sample_id: str, *, rejected_by: str, reason: str) -> dict[str, Any] | None:
     actor = _get_staff(str(rejected_by or ""), {"Lab Technician", "Administrator"})
-    if str(actor.get("Role")).casefold() == "lab technician" and not _is_on_duty(str(actor["Staff_ID"]), datetime.now()):
+    if str(actor.get("Role")).casefold() == "lab technician" and not _is_on_duty(str(actor["Staff_ID"]), _hospital_now()):
         raise ValueError("The rejecting technician is not on duty now.")
     reason = str(reason or "").strip()
     if not reason:
@@ -889,7 +902,7 @@ def reject_sample(sample_id: str, *, rejected_by: str, reason: str) -> dict[str,
 
 def start_processing(request_id: str, *, technician_id: str) -> dict[str, Any] | None:
     actor = _get_staff(technician_id, {"Lab Technician"})
-    if not _is_on_duty(technician_id, datetime.now()):
+    if not _is_on_duty(technician_id, _hospital_now()):
         raise ValueError("Technician is not on duty now.")
     with _file_lock:
         workbook = _open_workbook()
@@ -922,7 +935,7 @@ def _numeric_flag(value: str, parameter: dict[str, Any]) -> str:
 
 def enter_results(request_id: str, *, entered_by: str, results: list[dict[str, Any]]) -> dict[str, Any] | None:
     actor = _get_staff(str(entered_by or ""), {"Lab Technician", "Administrator"})
-    if str(actor.get("Role")).casefold() == "lab technician" and not _is_on_duty(entered_by, datetime.now()):
+    if str(actor.get("Role")).casefold() == "lab technician" and not _is_on_duty(entered_by, _hospital_now()):
         raise ValueError("Technician is not on duty now.")
     if not isinstance(results, list):
         raise ValueError("Results must be supplied as a list of parameter values.")
@@ -996,7 +1009,7 @@ def enter_results(request_id: str, *, entered_by: str, results: list[dict[str, A
                     "Flag": flag,
                     "Observation": str(item.get("Observation") or "").strip(),
                     "Entered_By": actor["Staff_ID"],
-                    "Entered_At": datetime.now().replace(microsecond=0).isoformat(sep=" "),
+                    "Entered_At": _hospital_now().replace(microsecond=0).isoformat(sep=" "),
                     "Superseded": False,
                     "Amends_Result_ID": None,
                 })
@@ -1013,7 +1026,7 @@ def enter_results(request_id: str, *, entered_by: str, results: list[dict[str, A
 def correct_result(result_id: str, *, corrected_by: str, result_value: str,
                    observation: str | None = None, correction_reason: str) -> dict[str, Any] | None:
     actor = _get_staff(str(corrected_by or ""), {"Lab Technician", "Administrator"})
-    if str(actor.get("Role")).casefold() == "lab technician" and not _is_on_duty(str(actor["Staff_ID"]), datetime.now()):
+    if str(actor.get("Role")).casefold() == "lab technician" and not _is_on_duty(str(actor["Staff_ID"]), _hospital_now()):
         raise ValueError("The correcting technician is not on duty now.")
     reason = str(correction_reason or "").strip()
     if not reason:
@@ -1053,7 +1066,7 @@ def correct_result(result_id: str, *, corrected_by: str, result_value: str,
                           "Flag": flag, "Reference_Range": ref,
                           "Observation": str(observation or "").strip(),
                           "Entered_By": actor["Staff_ID"],
-                          "Entered_At": datetime.now().replace(microsecond=0).isoformat(sep=" "),
+                          "Entered_At": _hospital_now().replace(microsecond=0).isoformat(sep=" "),
                           "Superseded": False, "Amends_Result_ID": old["Result_ID"]}
             _append_dict(workbook[RESULTS_SHEET], RESULT_HEADERS, new_result)
             _set_request_cell(workbook, req_row, "Status", "Results Entered")
@@ -1091,7 +1104,7 @@ def verify_results(request_id: str, *, verified_by: str, verification_note: str 
                 raise ValueError("There are no current results to verify.")
             if any(_id_key(result.get("Entered_By")) == _id_key(actor["Staff_ID"]) for result in current_results):
                 raise ValueError("The verifier must be a different staff member from the result entrant.")
-            now = datetime.now().replace(microsecond=0).isoformat(sep=" ")
+            now = _hospital_now().replace(microsecond=0).isoformat(sep=" ")
             _set_request_cell(workbook, row_number, "Status", "Verified")
             _set_request_cell(workbook, row_number, "Verified_By", actor["Staff_ID"])
             _set_request_cell(workbook, row_number, "Verified_At", now)
@@ -1111,13 +1124,21 @@ def release_report(request_id: str, *, released_by: str) -> dict[str, Any] | Non
             if not target:
                 return None
             row_number, request = target
-            if request["Status"] != "Verified" or not request.get("Verified_By"):
+            try:
+                import settings_store
+                verification_required = settings_store.get_settings()["laboratory"]["requireVerification"]
+            except (ImportError, OSError, ValueError, KeyError):
+                verification_required = True
+            if verification_required and (request["Status"] != "Verified" or not request.get("Verified_By")):
                 raise ValueError("Report release is permitted only after verification.")
-            now = datetime.now().replace(microsecond=0).isoformat(sep=" ")
+            if not verification_required and request["Status"] not in {"Results Entered", "Verified"}:
+                raise ValueError("Report release requires entered results.")
+            now = _hospital_now().replace(microsecond=0).isoformat(sep=" ")
             _set_request_cell(workbook, row_number, "Status", "Report Released")
             _set_request_cell(workbook, row_number, "Report_Released_At", now)
             _add_audit(workbook, request_id, "Report", request_id, "Report Released", actor["Staff_ID"], {
-                "Report_Version": request.get("Report_Version", 1), "Verified_By": request.get("Verified_By")})
+                "Report_Version": request.get("Report_Version", 1), "Verified_By": request.get("Verified_By"),
+                "Verification_Required": verification_required})
             _save_workbook(workbook)
             return _enrich_request(workbook, _lookup(_read_sheet(workbook, REQUESTS_SHEET), "Lab_Request_ID", request_id))
         finally:
@@ -1198,7 +1219,7 @@ def answer_structured_question(question: str, *, patient_id: str | None = None) 
         answer = "I can look up laboratory records here, but I cannot create, change, verify, cancel, or release a lab record in chat. Use the Laboratory workflow and confirm the action there."
         return {"answer": answer, "sources": [], "warnings": [], "validation_status": "structured"}
     if "technician availability" in q or "lab technician" in q:
-        now = datetime.now().replace(second=0, microsecond=0)
+        now = _hospital_now().replace(second=0, microsecond=0)
         availability = list_technician_availability(now.date(), now.time())
         available = [item for item in availability if item["On_Duty"]]
         answer = ("On-duty laboratory technicians now: " + ", ".join(f"{i['Full_Name']} ({i['Staff_ID']})" for i in available)
@@ -1251,20 +1272,48 @@ def get_report_pdf(request_id: str) -> bytes | None:
     if not request:
         return None
     if request.get("Status") != "Report Released":
-        raise ValueError("A PDF report is available only after verification and report release.")
+        raise ValueError("A PDF report is available only after verification (when required) and report release.")
+    try:
+        import settings_store
+        report_settings = settings_store.get_settings()
+        hospital = report_settings["general"]
+        lab_config = report_settings["laboratory"]
+    except (ImportError, OSError, ValueError, KeyError):
+        hospital = {"hospitalName": "MediCare Hospital"}
+        lab_config = {"reportHeader": "LABORATORY REPORT", "reportFooter": ""}
+
+    def report_datetime(value: Any) -> str:
+        if not value:
+            return "Not recorded"
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return str(value)
+        if parsed.tzinfo is not None:
+            parsed = parsed.replace(tzinfo=None)
+        date_format = hospital.get("dateFormat", "DD/MM/YYYY")
+        rendered_date = (parsed.strftime("%m/%d/%Y") if date_format == "MM/DD/YYYY"
+                         else parsed.strftime("%Y-%m-%d") if date_format == "YYYY-MM-DD"
+                         else parsed.strftime("%d/%m/%Y"))
+        return f"{rendered_date} {parsed.strftime('%H:%M')}"
     patient = patient_store.get_patient(str(request["Patient_ID"])) or {}
     verifier = staff_store.get_staff(str(request.get("Verified_By") or "")) or {}
     doctor = staff_store.get_staff(str(request.get("Referring_Doctor_ID") or "")) or {}
     samples_by_test = {_id_key(sample.get("Test_ID")): sample for sample in request["Samples"] if sample.get("Sample_Status") == "Collected"}
     lines = [
-        "MEDICARE HOSPITAL - LABORATORY REPORT",
+        str(hospital.get("hospitalName") or "MediCare Hospital"),
+        str(lab_config.get("reportHeader") or "LABORATORY REPORT"),
+        str(hospital.get("address") or ""),
+        " | ".join(value for value in (str(hospital.get("email") or ""), str(hospital.get("contactNumber") or "")) if value),
+        f"Time zone: {hospital.get('timeZone', 'Asia/Kolkata')}",
         f"Request: {request['Lab_Request_ID']}    Report version: {request['Report_Version']}" + ("    AMENDED" if request.get("Is_Amended") else ""),
         f"Patient: {patient.get('Full_Name', 'Unknown')}    Patient ID: {request['Patient_ID']}",
         f"Referring doctor: {doctor.get('Full_Name', request['Referring_Doctor_ID'])} ({request['Referring_Doctor_ID']})",
-        f"Requested: {request['Requested_At']}    Priority: {request['Priority']}",
-        f"Sample collection: {', '.join(sorted({str(s.get('Collection_Time')) for s in samples_by_test.values()})) or 'Not recorded'}",
-        f"Verified by: {verifier.get('Full_Name', request.get('Verified_By'))} ({request.get('Verified_By')}) at {request.get('Verified_At')}",
-        f"Released at: {request.get('Report_Released_At')}",
+        f"Requested: {report_datetime(request['Requested_At'])}    Priority: {request['Priority']}",
+        f"Sample collection: {', '.join(sorted({report_datetime(s.get('Collection_Time')) for s in samples_by_test.values()})) or 'Not recorded'}",
+        (f"Verified by: {verifier.get('Full_Name', request.get('Verified_By'))} ({request.get('Verified_By')}) at {report_datetime(request.get('Verified_At'))}"
+         if request.get("Verified_By") else "Verification: Not required by current laboratory policy"),
+        f"Released at: {report_datetime(request.get('Report_Released_At'))}",
         "DEMONSTRATION DATA: Seeded prices and reference ranges are examples; verify local laboratory-approved ranges.",
         "",
     ]
@@ -1281,8 +1330,67 @@ def get_report_pdf(request_id: str) -> bytes | None:
             if result.get("Observation"):
                 lines.append("Observation: " + result["Observation"])
         lines.append("")
-    lines.append("This report presents laboratory data only and does not provide a diagnosis or treatment recommendation.")
-    return _render_pdf(lines)
+    lines.append(str(lab_config.get("reportFooter") or "This report presents laboratory data only and does not provide a diagnosis or treatment recommendation."))
+    return _render_pdf(lines, _prepare_report_logo(str(hospital.get("logoDataUrl") or "")))
+
+
+def _prepare_report_logo(data_url: str) -> dict[str, Any] | None:
+    """Convert a configured JPEG or non-interlaced RGB/grayscale PNG into a PDF image stream."""
+    if not data_url.startswith("data:image/") or "," not in data_url:
+        return None
+    header, encoded = data_url.split(",", 1)
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, base64.binascii.Error):
+        return None
+    if len(raw) > 512 * 1024:
+        return None
+    if "image/jpeg" in header:
+        offset = 2
+        while offset + 9 < len(raw) and raw[offset] == 0xFF:
+            marker = raw[offset + 1]
+            offset += 2
+            if marker in {0xD8, 0xD9}:
+                continue
+            if offset + 2 > len(raw):
+                break
+            segment_length = int.from_bytes(raw[offset:offset + 2], "big")
+            if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF} and offset + 7 <= len(raw):
+                height = int.from_bytes(raw[offset + 3:offset + 5], "big")
+                width = int.from_bytes(raw[offset + 5:offset + 7], "big")
+                components = raw[offset + 7]
+                if 0 < width <= 4096 and 0 < height <= 4096 and components == 3:
+                    return {"bytes": raw, "width": width, "height": height, "filter": "DCTDecode", "colors": 3, "color_space": "DeviceRGB"}
+                return None
+            if segment_length < 2:
+                break
+            offset += segment_length
+        return None
+    if "image/png" not in header or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    offset = 8
+    image_data = bytearray()
+    width = height = bit_depth = color_type = interlace = None
+    while offset + 12 <= len(raw):
+        length = int.from_bytes(raw[offset:offset + 4], "big")
+        kind = raw[offset + 4:offset + 8]
+        payload = raw[offset + 8:offset + 8 + length]
+        if len(payload) != length:
+            return None
+        if kind == b"IHDR" and length == 13:
+            width = int.from_bytes(payload[:4], "big")
+            height = int.from_bytes(payload[4:8], "big")
+            bit_depth, color_type, interlace = payload[8], payload[9], payload[12]
+        elif kind == b"IDAT":
+            image_data.extend(payload)
+        elif kind == b"IEND":
+            break
+        offset += 12 + length
+    if not width or not height or width > 4096 or height > 4096 or bit_depth != 8 or interlace != 0 or color_type not in {0, 2} or not image_data:
+        return None
+    colors = 3 if color_type == 2 else 1
+    return {"bytes": bytes(image_data), "width": width, "height": height, "filter": "FlateDecode", "colors": colors,
+            "color_space": "DeviceRGB" if colors == 3 else "DeviceGray"}
 
 
 def _pdf_escape(text: str) -> bytes:
@@ -1291,7 +1399,7 @@ def _pdf_escape(text: str) -> bytes:
     return safe.encode("latin-1")
 
 
-def _render_pdf(lines: list[str]) -> bytes:
+def _render_pdf(lines: list[str], logo: dict[str, Any] | None = None) -> bytes:
     wrapped = []
     for line in lines:
         value = str(line)
@@ -1303,16 +1411,34 @@ def _render_pdf(lines: list[str]) -> bytes:
     kids = b" ".join(f"{page_id} 0 R".encode() for page_id in page_ids)
     objects.append(b"<< /Type /Pages /Kids [" + kids + f"] /Count {len(pages)} >>".encode())
     objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    logo_id = 4 + 2 * len(pages) if logo else None
+    if logo:
+        scale = min(72 / logo["width"], 45 / logo["height"])
+        image_width, image_height = logo["width"] * scale, logo["height"] * scale
+        commands_for_logo = f"q {image_width:.2f} 0 0 {image_height:.2f} {535 - image_width:.2f} 742 cm /HospitalLogo Do Q".encode()
+    else:
+        commands_for_logo = None
     for index, page in enumerate(pages):
         page_id = 4 + 2 * index
         content_id = page_id + 1
-        commands = [b"BT /F1 9 Tf 40 755 Td 12 TL"]
+        commands = ([commands_for_logo] if commands_for_logo else []) + [b"BT /F1 9 Tf 40 755 Td 12 TL"]
         for line in page:
             commands.append(b"(" + _pdf_escape(line) + b") Tj T*")
         commands.append(b"ET")
         content = b"\n".join(commands)
-        objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>".encode())
+        xobject_resource = f" /XObject << /HospitalLogo {logo_id} 0 R >>" if logo_id else ""
+        objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >>{xobject_resource} >> /Contents {content_id} 0 R >>".encode())
         objects.append(b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream")
+    if logo:
+        if logo["filter"] == "FlateDecode":
+            decode_parameters = f" /DecodeParms << /Predictor 15 /Colors {logo['colors']} /BitsPerComponent 8 /Columns {logo['width']} >>"
+        else:
+            decode_parameters = ""
+        objects.append(
+            f"<< /Type /XObject /Subtype /Image /Width {logo['width']} /Height {logo['height']} "
+            f"/ColorSpace /{logo['color_space']} /BitsPerComponent 8 /Filter /{logo['filter']}{decode_parameters} "
+            f"/Length {len(logo['bytes'])} >>\nstream\n".encode() + logo["bytes"] + b"\nendstream"
+        )
     output = bytearray(b"%PDF-1.4\n% MediCare laboratory report\n")
     offsets = [0]
     for number, body in enumerate(objects, start=1):

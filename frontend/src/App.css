@@ -1072,11 +1072,104 @@ button:disabled {
 .app-shell {
   font-family: "DM Sans", sans-serif;
   color: #244653;
+  font-size: calc(14px * var(--app-font-scale, 1));
 }
 
 .main-content {
   min-width: 0;
   padding: 28px;
+}
+
+.brand-icon img {
+  width: 100%;
+  height: 100%;
+  padding: 4px;
+  object-fit: contain;
+  border-radius: inherit;
+}
+
+.sidebar-brand h2 {
+  max-width: 160px;
+  overflow-wrap: anywhere;
+  font-size: 17px;
+}
+
+.sidebar-link.active {
+  background: color-mix(in srgb, var(--accent-color, #147d79) 13%, white);
+  color: var(--accent-color, #147d79);
+  box-shadow: inset 3px 0 var(--accent-color, #147d79);
+}
+
+.sidebar-link:not(:disabled):hover {
+  background: color-mix(in srgb, var(--accent-color, #147d79) 9%, white);
+  color: var(--accent-color, #147d79);
+}
+
+.brand-icon {
+  background: color-mix(in srgb, var(--accent-color, #147d79) 16%, white);
+  color: var(--accent-color, #147d79);
+  overflow: hidden;
+}
+
+.topbar-eyebrow { color: var(--accent-color, #147d79); }
+
+.app-shell[data-theme="dark"] {
+  color: #d9e5eb;
+  background: #101b24;
+}
+
+.app-shell[data-theme="dark"] .main-content { background: #101b24; }
+.app-shell[data-theme="dark"] .topbar,
+.app-shell[data-theme="dark"] .dashboard-card,
+.app-shell[data-theme="dark"] .dashboard-action-card,
+.app-shell[data-theme="dark"] .chat-container,
+.app-shell[data-theme="dark"] .patient-details-container,
+.app-shell[data-theme="dark"] .patient-table-container,
+.app-shell[data-theme="dark"] .attendance-panel,
+.app-shell[data-theme="dark"] .appointment-panel,
+.app-shell[data-theme="dark"] .appointment-dashboard-card,
+.app-shell[data-theme="dark"] .lab-panel,
+.app-shell[data-theme="dark"] .lab-card {
+  border-color: #2c414c;
+  background-color: #1a2a35;
+  color: #d4e2e8;
+}
+
+.app-shell[data-theme="dark"] .topbar-title h1,
+.app-shell[data-theme="dark"] .dashboard-heading h1,
+.app-shell[data-theme="dark"] .dashboard-card h3,
+.app-shell[data-theme="dark"] .dashboard-action-card strong {
+  color: #e0ebf0;
+}
+
+.app-shell[data-theme="dark"] .topbar-title p,
+.app-shell[data-theme="dark"] .dashboard-heading p,
+.app-shell[data-theme="dark"] .dashboard-card p {
+  color: #9bb0bb;
+}
+
+.app-shell[data-theme="dark"] input,
+.app-shell[data-theme="dark"] select,
+.app-shell[data-theme="dark"] textarea {
+  border-color: #3b505b;
+  background: #12212a;
+  color: #e1ebef;
+}
+
+.app-shell[data-theme="dark"] .patient-table th,
+.app-shell[data-theme="dark"] .attendance-table th,
+.app-shell[data-theme="dark"] .appointment-table th,
+.app-shell[data-theme="dark"] .lab-table th {
+  background: #20343f;
+  color: #d1e0e6;
+}
+
+.app-shell[data-theme="dark"] .patient-table td,
+.app-shell[data-theme="dark"] .attendance-table td,
+.app-shell[data-theme="dark"] .appointment-table td,
+.app-shell[data-theme="dark"] .lab-table td {
+  border-color: #2d414b;
+  color: #c6d7de;
 }
 
 .sidebar {
