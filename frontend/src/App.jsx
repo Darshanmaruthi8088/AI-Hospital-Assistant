@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import "./App.css";
+import Appointments from "./Appointments.jsx";
 
 const localDateValue = (value) => {
   const date = value instanceof Date ? value : new Date(value);
@@ -1413,7 +1414,10 @@ function App() {
             <span className="sidebar-icon">◷</span> Shift Management
           </button>
 
-          <button className="sidebar-link" disabled>
+          <button
+            className={`sidebar-link ${activePage === "appointments" ? "active" : ""}`}
+            onClick={() => setActivePage("appointments")}
+          >
             <span className="sidebar-icon">▣</span> Appointments
           </button>
 
@@ -1466,6 +1470,8 @@ function App() {
                     ? "Duty Roster"
                   : activePage === "attendance"
                     ? "Attendance Management"
+                  : activePage === "appointments"
+                    ? "Appointment Management"
                   : "Chat Assistant"}
           </h1>
           <p>
@@ -1481,6 +1487,8 @@ function App() {
                     ? "Plan, review and cancel staff duty assignments"
                   : activePage === "attendance"
                     ? "Record and correct attendance linked to duty assignments"
+                  : activePage === "appointments"
+                    ? "Book and manage visits using live doctor duty availability"
                   : "Ask questions about hospital information"}
           </p>
         </div>
@@ -3515,6 +3523,8 @@ function App() {
             </div>
           )}
         </section>
+      ) : activePage === "appointments" ? (
+        <Appointments />
       ) : (
         <>
       <main className="chat-container">
@@ -3530,7 +3540,7 @@ function App() {
 
             <p>
               Get reliable information about hospital procedures,
-              laboratory rules, and staff duty schedules.
+              laboratory rules, staff duty schedules, and live appointment records.
             </p>
 
             <div className="quick-prompts-label">SUGGESTED QUESTIONS</div>
@@ -3590,6 +3600,8 @@ function App() {
                       "Second-pass citation check could not verify an answer."}
                     {message.validationStatus === "not_applicable" &&
                       "Citation check not applicable."}
+                    {message.validationStatus === "structured" &&
+                      "Live appointment data read from current patient, staff, duty, and appointment records. Chat does not modify records."}
                   </div>
 
                   {message.warnings?.length > 0 && (
@@ -3604,7 +3616,7 @@ function App() {
                   )}
 
                   <div className="message-sources">
-                    <h4>Cited Source Chunks</h4>
+                    <h4>Cited Sources and Records</h4>
                     {message.sources?.length > 0 ? (
                       <ul className="source-chunk-list">
                         {message.sources.map((source, sourceIndex) => (

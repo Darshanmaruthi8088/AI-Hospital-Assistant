@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import patient_store
 import staff_store
+import appointment_store
 from rag_engine import answer_patient_question, answer_question
 
 app = FastAPI(
@@ -17,7 +18,12 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -133,6 +139,35 @@ class AttendanceCreateRequest(AttendanceFields):
 class AttendanceCorrectionRequest(AttendanceFields):
     Recorded_By: str = Field(..., min_length=1, max_length=32767)
     Correction_Reason: str = Field(..., min_length=1, max_length=32767)
+
+
+class AppointmentBookingRequest(APIRequestModel):
+    Patient_ID: str = Field(..., min_length=1, max_length=100)
+    Doctor_ID: str = Field(..., min_length=1, max_length=100)
+    Department: str = Field(..., min_length=1, max_length=200)
+    Appointment_Date: date
+    Appointment_Time: time
+    Reason_For_Visit: str = Field(..., min_length=1, max_length=1000)
+
+
+class AppointmentRescheduleRequest(AppointmentBookingRequest):
+    Rescheduled_By: str = Field(..., min_length=1, max_length=200)
+    Reschedule_Reason: str = Field(..., min_length=1, max_length=1000)
+
+
+class AppointmentCancelRequest(APIRequestModel):
+    Cancelled_By: str = Field(..., min_length=1, max_length=200)
+    Cancellation_Reason: str = Field(..., min_length=1, max_length=1000)
+
+
+class AppointmentStatusRequest(APIRequestModel):
+    Status: Literal["Checked In", "In Consultation", "Completed", "No Show"]
+    Updated_By: str = Field(..., min_length=1, max_length=200)
+
+
+@app.on_event("startup")
+def initialize_appointment_records():
+    appointment_store.initialize_store()
 
 
 @app.get("/")
@@ -441,7 +476,6 @@ def cancel_duty_assignment_record(
         )
         if assignment is None:
             raise HTTPException(status_code=404, detail="Duty assignment not found.")
-        return assignment
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except OSError as error:
@@ -449,6 +483,21 @@ def cancel_duty_assignment_record(
             status_code=503,
             detail="Duty assignment storage is unavailable.",
         ) from error
+
+    try:
+        assignment["Affected_Appointments_Flagged"] = appointment_store.flag_assignment_cancellation(
+            assignment_id,
+            request.Cancellation_Reason,
+        )
+    except (OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The duty assignment was cancelled, but affected appointments "
+                "could not be flagged for rescheduling."
+            ),
+        ) from error
+    return assignment
 
 
 @app.get("/attendance")
@@ -516,12 +565,178 @@ def update_attendance_record(
         ) from error
 
 
+@app.get("/appointments/availability")
+def get_appointment_availability(
+    doctor_id: str,
+    appointment_date: date,
+    patient_id: str | None = None,
+    exclude_appointment_id: str | None = None,
+):
+    try:
+        return appointment_store.get_available_slots(
+            doctor_id,
+            appointment_date,
+            patient_id=patient_id,
+            exclude_appointment_id=exclude_appointment_id,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Appointment or roster storage is unavailable.",
+        ) from error
+
+
+@app.get("/appointments/summary")
+def get_appointment_summary():
+    try:
+        return appointment_store.get_appointment_summary()
+    except (OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Appointment storage is unavailable or invalid.",
+        ) from error
+
+
+@app.get("/appointments/search")
+def search_appointment_records(q: str):
+    if not q.strip():
+        raise HTTPException(status_code=400, detail="Search query cannot be empty.")
+    try:
+        return appointment_store.search_appointments(q)
+    except (OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Appointment or patient/staff storage is unavailable or invalid.",
+        ) from error
+
+
+@app.get("/appointments")
+def list_appointment_records(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    doctor_id: str | None = None,
+    department: str | None = None,
+    patient_id: str | None = None,
+    status: str | None = None,
+    q: str | None = None,
+):
+    try:
+        return appointment_store.list_appointments(
+            date_from=date_from,
+            date_to=date_to,
+            doctor_id=doctor_id,
+            department=department,
+            patient_id=patient_id,
+            status=status,
+            query=q,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Appointment or patient/staff storage is unavailable.",
+        ) from error
+
+
+@app.post("/appointments", status_code=201)
+def create_appointment_record(request: AppointmentBookingRequest):
+    try:
+        return appointment_store.book_appointment(request.model_dump())
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Appointment, patient, staff, or roster storage is unavailable.",
+        ) from error
+
+
+@app.get("/appointments/{appointment_id}")
+def get_appointment_record(appointment_id: str):
+    try:
+        appointment = appointment_store.get_appointment(appointment_id)
+    except (OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Appointment or patient/staff storage is unavailable or invalid.",
+        ) from error
+    if appointment is None:
+        raise HTTPException(status_code=404, detail="Appointment not found.")
+    return appointment
+
+
+@app.put("/appointments/{appointment_id}/reschedule")
+def reschedule_appointment_record(
+    appointment_id: str,
+    request: AppointmentRescheduleRequest,
+):
+    try:
+        appointment = appointment_store.reschedule_appointment(
+            appointment_id,
+            request.model_dump(),
+        )
+        if appointment is None:
+            raise HTTPException(status_code=404, detail="Appointment not found.")
+        return appointment
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Appointment, patient, staff, or roster storage is unavailable.",
+        ) from error
+
+
+@app.post("/appointments/{appointment_id}/cancel")
+def cancel_appointment_record(
+    appointment_id: str,
+    request: AppointmentCancelRequest,
+):
+    try:
+        appointment = appointment_store.cancel_appointment(
+            appointment_id,
+            cancelled_by=request.Cancelled_By,
+            cancellation_reason=request.Cancellation_Reason,
+        )
+        if appointment is None:
+            raise HTTPException(status_code=404, detail="Appointment not found.")
+        return appointment
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Appointment storage is unavailable.") from error
+
+
+@app.patch("/appointments/{appointment_id}/status")
+def update_appointment_record_status(
+    appointment_id: str,
+    request: AppointmentStatusRequest,
+):
+    try:
+        appointment = appointment_store.update_appointment_status(
+            appointment_id,
+            status=request.Status,
+            updated_by=request.Updated_By,
+        )
+        if appointment is None:
+            raise HTTPException(status_code=404, detail="Appointment not found.")
+        return appointment
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Appointment storage is unavailable.") from error
+
+
 @app.post("/ask")
 def ask(request: QuestionRequest):
     question = request.question.strip()
     if not question:
         raise HTTPException(status_code=422, detail="Question must not be blank.")
 
+    patient_id = None
     if request.patient_id is not None:
         patient_id = request.patient_id.strip()
         if not patient_id:
@@ -535,6 +750,19 @@ def ask(request: QuestionRequest):
             ) from error
         if patient is None:
             raise HTTPException(status_code=404, detail="Patient not found.")
+
+    if appointment_store.is_appointment_question(question):
+        try:
+            result = appointment_store.answer_appointment_question(
+                question,
+                patient_id=patient_id,
+            )
+        except (OSError, ValueError) as error:
+            raise HTTPException(
+                status_code=503,
+                detail="Appointment, patient, staff, or roster data could not be read.",
+            ) from error
+    elif patient_id is not None:
         try:
             result = answer_patient_question(question, patient)
         except Exception as error:
